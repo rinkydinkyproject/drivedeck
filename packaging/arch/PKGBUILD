@@ -1,6 +1,6 @@
 # Maintainer: rinkydinkyproject <https://github.com/rinkydinkyproject/drivedeck>
 pkgname=drivedeck
-pkgver=1.1.0
+pkgver=1.2.0
 pkgrel=1
 pkgdesc="Universal Linux Drive Health, SAS Firmware & MooseFS Cluster Management GUI and Live Dashboard"
 arch=('any')

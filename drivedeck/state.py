@@ -74,9 +74,13 @@ def collect_full_snapshot(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     mfs_disks_by_mount = mfs.get("disks_by_mount", {}) if mfs.get("connected") else {}
     mfs_cs_by_port = mfs.get("chunkservers", {}) if mfs.get("connected") else {}
     mfs_local_cfgs = mfs.get("local_configs", {}) if mfs.get("available") else {}
+    mfs_local_mounts = mfs.get("local_mounts", {}) if mfs.get("available") else {}
 
-    # Build quick lookup from mount path -> local MFS config
-    cfg_by_mount = {c["mount_path"]: c for c in mfs_local_cfgs.values() if c.get("mount_path")}
+    # Build quick lookup from mount path -> local MFS config (handles BOTH dedicated and pooled chunkservers!)
+    cfg_by_mount = dict(mfs_local_mounts)
+    for c in mfs_local_cfgs.values():
+        if c.get("mount_path") and c["mount_path"] not in cfg_by_mount:
+            cfg_by_mount[c["mount_path"]] = {**c, "cs_id": c["id"]}
     mfs_mount_base = cfg.get("mfs_mount_base", "/mnt/mfsdrvs").rstrip("/")
 
     enriched_drives: list[dict[str, Any]] = []
@@ -116,16 +120,17 @@ def collect_full_snapshot(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
                 matched_mfs_id = os.path.basename(mp_clean)
             if mp_clean in cfg_by_mount:
                 matched_local_cfg = cfg_by_mount[mp_clean]
-                matched_mfs_id = matched_local_cfg["id"]
+                matched_mfs_id = os.path.basename(mp_clean) or matched_local_cfg.get("cs_id", matched_local_cfg["id"])
 
-        # Fallback match via /etc/mfs config ID against ALL by-id symlinks, WWN, or serial tokens
-        if not matched_local_cfg and mfs_local_cfgs:
+        # Fallback match via mount basename in local_mounts / local_configs against ALL by-id symlinks, WWN, or serial tokens
+        if not matched_local_cfg and (cfg_by_mount or mfs_local_cfgs):
             by_ids = set(d.get("by_id_all") or [])
             if d.get("suggested_name"):
                 by_ids.add(d["suggested_name"])
             serial_tokens = [tok for tok in (d.get("serial") or "").split() if len(tok) >= 6]
             wwn_clean = (d.get("wwn") or "").replace("0x", "").lower()
-            for cid, cinfo in mfs_local_cfgs.items():
+            for mp_key, cinfo in cfg_by_mount.items():
+                cid = os.path.basename(mp_key) or cinfo.get("cs_id", cinfo["id"])
                 cid_l = cid.lower()
                 if (
                     cid in by_ids
@@ -135,11 +140,11 @@ def collect_full_snapshot(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
                 ):
                     matched_local_cfg = cinfo
                     matched_mfs_id = cid
-                    if cinfo.get("mount_path") in mfs_disks_by_mount:
-                        matched_mfs_disk = mfs_disks_by_mount[cinfo["mount_path"]]
+                    if mp_key in mfs_disks_by_mount:
+                        matched_mfs_disk = mfs_disks_by_mount[mp_key]
                     break
 
-        if not matched_mfs_disk and matched_local_cfg and matched_local_cfg.get("port"):
+        if not matched_mfs_disk and matched_local_cfg and not matched_local_cfg.get("is_pooled") and matched_local_cfg.get("port"):
             matched_mfs_disk = mfs.get("disks_by_port", {}).get(matched_local_cfg["port"])
 
         matched_cs = None
@@ -191,9 +196,12 @@ def collect_full_snapshot(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         else:
             role = "unmounted_formatted"
 
+        is_pooled_cs = bool(matched_local_cfg and matched_local_cfg.get("is_pooled"))
+        disk_status_l = (matched_mfs_disk or {}).get("status", "").lower()
         is_evacuating = bool(
             (matched_local_cfg and matched_local_cfg.get("marked_removal"))
-            or (matched_cs and (matched_cs.get("rem_chunks", 0) > 0 or matched_cs.get("rem_status") in ("NOT READY", "READY")))
+            or ("removal" in disk_status_l)
+            or (not is_pooled_cs and matched_cs and (matched_cs.get("rem_chunks", 0) > 0 or matched_cs.get("rem_status") in ("NOT READY", "READY")))
         )
 
         # Prefer MooseFS capacity & I/O stats for MFS drives if statvfs isn't visible
@@ -227,9 +235,14 @@ def collect_full_snapshot(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         if is_evacuating:
             counts["evacuating"] += 1
 
+        media_type = "nvme" if (d["tran"] == "nvme" or dev_name.startswith("nvme")) else ("ssd" if not d.get("rota", True) else "hdd")
         dfw = drive_fw_map.get(dev_name, {})
+        cs_labels = (matched_cs or {}).get("labels") or (matched_local_cfg or {}).get("labels") or "-"
+        if cs_labels == "-":
+            cs_labels = ""
         record = {
             **d,
+            "media_type": media_type,
             "firmware_rev": dfw.get("firmware_rev", ""),
             "sg_dev": dfw.get("sg_dev", ""),
             "role": role,
@@ -238,14 +251,21 @@ def collect_full_snapshot(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             "mfs_id": matched_mfs_id or d["suggested_name"],
             "mfs": {
                 "id": matched_mfs_id,
+                "cs_id": (matched_local_cfg or {}).get("cs_id") or (matched_local_cfg or {}).get("id") or matched_mfs_id,
                 "port": (matched_mfs_disk or matched_local_cfg or {}).get("port"),
                 "mount_path": (matched_mfs_disk or {}).get("path") or (matched_local_cfg or {}).get("mount_path", ""),
                 "status": (matched_mfs_disk or {}).get("status", "configured (offline)" if matched_local_cfg else ""),
                 "last_error": (matched_mfs_disk or {}).get("last_error", ""),
                 "chunks": (matched_mfs_disk or {}).get("chunks", 0),
+                "labels": cs_labels,
+                "is_pooled": is_pooled_cs,
+                "pool_disk_count": (matched_local_cfg or {}).get("disk_count", 1),
                 "marked_removal": bool(matched_local_cfg and matched_local_cfg.get("marked_removal")),
-                "rem_status": (matched_cs or {}).get("rem_status", ""),
-                "rem_chunks": (matched_cs or {}).get("rem_chunks", 0),
+                "rem_status": (
+                    "READY" if ("ready" in disk_status_l and "not ready" not in disk_status_l)
+                    else ("NOT READY" if "removal" in disk_status_l else (matched_cs or {}).get("rem_status", ""))
+                ),
+                "rem_chunks": (matched_mfs_disk or {}).get("chunks", 0) if is_pooled_cs else (matched_cs or {}).get("rem_chunks", 0),
                 "reg_chunks": (matched_cs or {}).get("reg_chunks", 0),
                 "queue_state": (matched_cs or {}).get("queue_state", ""),
                 "leave_space": (matched_local_cfg or {}).get("leave_space", ""),

@@ -11,8 +11,12 @@ DriveDeck is a lightweight, zero-build-step desktop GUI & wallboard monitor dash
   - Live **MooseFS Cluster Telemetry**: Total/Used/Free capacity, Chunk Health Matrix (`Missing / Endangered / Undergoal / Stable / Overgoal`), and live **Evacuation Progress & ETA** banners.
 - **Dedicated Drive Management Tab:**
   - **Non-Cluster / Available Drive Discovery:** Automatically detects blank/unformatted drives, formatted non-cluster partitions, 520B NetApp/EMC sector drives, and (optionally) USB drives.
-  - **Interactive Add Drive Wizard:** Choose **Add to MooseFS** or **Standalone Mount**, **Format (`XFS` / `ext4` / `Btrfs`)** or **Adopt Existing Partition**, customize label/mount/port/leave-space/fsync, preview a **Dry-Run Plan**, run automatic **SMART & Helium pre-flight checks**, and automatically back up `/etc/fstab`.
-  - **Evacuate & Retire Controls:** Mark `*` & reload chunkservers, safely retire once `reg=0 & READY` (stop chunkserver, unmount, backup & comment `/etc/fstab`, archive configs to `/etc/mfs/retired/`), or unmount standalone drives.
+  - **Interactive Add Drive Wizard:**
+    - Choose **Add to MooseFS** or **Standalone Mount**, **Format (`XFS` / `ext4` / `Btrfs`)** or **Adopt Existing Partition**.
+    - **Chunkserver Topology Choices:** Provision a drive as its own **Dedicated Chunkserver** (per-drive isolation/port), **Pool Into an Existing Chunkserver** (zero-downtime append to `mfshdd*.cfg` + reload), or **Create a New Named Shared Pool** (e.g., `ssd-pool`, `nvme-pool`).
+    - **Automatic SSD / NVMe Storage Class Provisioning:** Auto-detects NVMe and SATA/SAS SSDs, suggests chunkserver `LABELS` (`N` / `S`), and creates/ensures a dedicated strict MooseFS storage class via `mfsscadmin` — plus a built-in **Storage Classes & Chunkserver Label Manager** in Drive Management.
+    - Includes **Dry-Run Preview**, automatic **SMART & Helium pre-flight checks**, and automatic `/etc/fstab` backups.
+  - **Pool-Safe Evacuate & Retire Controls:** Mark `*` on ONLY the selected drive's mount line, reload sibling drives with zero downtime when retiring from a shared pool (or stop & archive configs to `/etc/mfs/retired/` when dedicated), or unmount standalone drives.
 - **SAS Topology & 5-Second Live PHY Error Catcher:** Visualizes HBA → Expander → 4-lane PHY Group → Drive bays and samples live `+invalid_dword` / `+sync_loss` deltas to pinpoint flaky cables or backplane slots.
 - **SAS Firmware & Diagnostics Tools (with Live Streaming Console):**
   - **Live Hardware Inventory:** Automatically reads SAS/RAID HBA firmware/BIOS/MPI/NVData versions (`/sys/class/scsi_host`), SAS Expanders & SES Enclosures (`/sys/class/sas_expander`, `/sys/class/enclosure`, `/dev/sg*`), and drive firmware revisions + sector sizes.

@@ -187,6 +187,15 @@ class DriveDeckApp:
             "--device", str(body.get("device", "")),
             "--target", str(body.get("target", "standalone")),
             "--action", str(body.get("action", "format")),
+            "--cs-mode", str(body.get("cs_mode", "dedicated")),
+            "--pool-cs-id", str(body.get("pool_cs_id", "")),
+            "--pool-name", str(body.get("pool_name", "")),
+            "--labels", str(body.get("labels", "")),
+            "--sclass-name", str(body.get("sclass_name", "")),
+            "--sclass-keep", str(body.get("sclass_keep", "")),
+            "--sclass-mode", str(body.get("sclass_mode", "strict")),
+            "--sclass-desc", str(body.get("sclass_desc", "")),
+            "--mfs-client-mount", str(body.get("mfs_client_mount") or self.cfg.get("mfs_client_mount", "/mnt/mfs")),
             "--fstype", str(body.get("fstype", "xfs")),
             "--label", str(body.get("label", "")),
             "--drive-id", str(body.get("drive_id", "")),
@@ -201,6 +210,8 @@ class DriveDeckApp:
             "--leave-space", str(body.get("leave_space") or self.cfg.get("default_leave_space", "50GiB")),
             "--nice-level", str(body.get("nice_level", self.cfg.get("default_nice_level", 5))),
         ]
+        if body.get("sclass_create", False):
+            args.append("--sclass-create")
         if body.get("fsync", True):
             args.append("--fsync")
         if body.get("add_fstab", True):
@@ -222,6 +233,8 @@ class DriveDeckApp:
         args = [
             "evacuate-drive",
             "--drive-id", str(body.get("drive_id", "")),
+            "--cs-id", str(body.get("cs_id", "")),
+            "--mount-path", str(body.get("mount_path", "")),
             "--mfs-etc-dir", str(self.cfg.get("mfs_etc_dir", "/etc/mfs")),
         ]
         if dry_run:
@@ -237,6 +250,8 @@ class DriveDeckApp:
         args = [
             "retire-drive",
             "--drive-id", str(body.get("drive_id", "")),
+            "--cs-id", str(body.get("cs_id", "")),
+            "--mount-path", str(body.get("mount_path", "")),
             "--master-host", str(self.cfg.get("master_host", "127.0.0.1")),
             "--mfs-etc-dir", str(self.cfg.get("mfs_etc_dir", "/etc/mfs")),
             "--mfs-mount-base", str(self.cfg.get("mfs_mount_base", "/mnt/mfsdrvs")),
@@ -258,6 +273,43 @@ class DriveDeckApp:
             "--drive-id", str(body.get("drive_id", "")),
             "--action", str(body.get("action", "reload")),
             "--mfs-etc-dir", str(self.cfg.get("mfs_etc_dir", "/etc/mfs")),
+        ]
+        if dry_run:
+            args.append("--dry-run")
+        res = await self.run_helper(args, needs_root=not dry_run)
+        if not dry_run and res.get("ok"):
+            await self.refresh_snapshot()
+        return web.json_response(res)
+
+    async def handle_chunkserver_labels(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        dry_run = bool(body.get("dry_run", True))
+        args = [
+            "chunkserver-labels",
+            "--cs-id", str(body.get("cs_id", "")),
+            "--labels", str(body.get("labels", "")),
+            "--mfs-etc-dir", str(self.cfg.get("mfs_etc_dir", "/etc/mfs")),
+        ]
+        if dry_run:
+            args.append("--dry-run")
+        res = await self.run_helper(args, needs_root=not dry_run)
+        if not dry_run and res.get("ok"):
+            await self.refresh_snapshot()
+        return web.json_response(res)
+
+    async def handle_sclass_manage(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        dry_run = bool(body.get("dry_run", True))
+        args = [
+            "sclass-manage",
+            "--action", str(body.get("action", "create")),
+            "--name", str(body.get("name", "")),
+            "--keep-expr", str(body.get("keep_expr", "")),
+            "--create-expr", str(body.get("create_expr", "")),
+            "--arch-expr", str(body.get("arch_expr", "")),
+            "--labels-mode", str(body.get("labels_mode", "strict")),
+            "--desc", str(body.get("desc", "")),
+            "--mfs-client-mount", str(body.get("mfs_client_mount") or self.cfg.get("mfs_client_mount", "/mnt/mfs")),
         ]
         if dry_run:
             args.append("--dry-run")
@@ -624,6 +676,8 @@ class DriveDeckApp:
         app.router.add_post("/api/actions/evacuate", self.handle_evacuate)
         app.router.add_post("/api/actions/retire", self.handle_retire)
         app.router.add_post("/api/actions/chunkserver", self.handle_chunkserver_ctl)
+        app.router.add_post("/api/actions/chunkserver-labels", self.handle_chunkserver_labels)
+        app.router.add_post("/api/actions/sclass", self.handle_sclass_manage)
         app.router.add_post("/api/actions/unmount", self.handle_unmount)
         app.router.add_post("/api/actions/mount", self.handle_mount)
         app.router.add_get("/api/firmware/inventory", self.handle_firmware_inventory)

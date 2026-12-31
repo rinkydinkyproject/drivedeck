@@ -223,7 +223,7 @@
               </div>
               <div class="row-gap">
                 <span class="mono">${ev.progress_pct?.toFixed(1) ?? "0.0"}% • ${(ev.overgoal_chunks ?? 0).toLocaleString()} / ${ev.rem_chunks.toLocaleString()} chunks • ${ev.read_mbs} MiB/s • ${etaTxt}</span>
-                ${isReady ? `<button class="btn btn-sm btn-ok" onclick="window.__ddRetire('${esc(ev.drive_id)}')">Retire Now</button>` : ""}
+                ${isReady ? `<button class="btn btn-sm btn-ok" onclick="window.__ddRetire('${esc(ev.drive_id)}','${esc(ev.cs_id || '')}','${esc(ev.mount_path || '')}')">Retire Now</button>` : ""}
               </div>
             </div>
             <div class="progress-track"><div class="progress-fill ${isReady ? "ok" : "warn"}" style="width:${Math.min(100, ev.progress_pct || 0)}%"></div></div>
@@ -279,6 +279,25 @@
     });
   }
 
+  function mediaPill(d) {
+    if (d.media_type === "nvme") return `<span class="pill pill-purple">NVMe</span>`;
+    if (d.media_type === "ssd") return `<span class="pill pill-ok">SSD</span>`;
+    return "";
+  }
+
+  function mfsRolePills(d) {
+    if (!d.is_mfs) {
+      if (d.is_system) return `<span class="pill pill-purple">SYSTEM</span>`;
+      if (d.is_blank) return `<span class="pill pill-ok">UNFORMATTED</span>`;
+      return `<span class="pill pill-muted">${esc(d.fstype || d.role || "DISK")}</span>`;
+    }
+    const poolTag = d.mfs?.is_pooled
+      ? `<span class="pill pill-accent" title="Pooled chunkserver '${esc(d.mfs.cs_id)}' (${d.mfs.pool_disk_count} drives)">POOL :${d.mfs.port ?? "?"} (${d.mfs.pool_disk_count}d)</span>`
+      : `<span class="pill pill-accent">MFS :${d.mfs?.port ?? "?"}</span>`;
+    const lblTag = d.mfs?.labels ? ` <span class="pill pill-purple" title="MooseFS Chunkserver Labels">${esc(d.mfs.labels)}</span>` : "";
+    return `${poolTag}${lblTag}`;
+  }
+
   function renderDashboardDrives(snap) {
     const list = filterDrives(snap.drives || []);
     const grid = $("#drives-grid");
@@ -293,13 +312,7 @@
       }
       grid.innerHTML = list.map((d) => {
         const usedPct = d.used_pct !== null && d.used_pct !== undefined ? d.used_pct : 0;
-        const roleTag = d.is_mfs
-          ? `<span class="pill pill-accent">MFS :${d.mfs?.port ?? "?"}</span>`
-          : d.is_system
-            ? `<span class="pill pill-purple">SYSTEM</span>`
-            : d.is_blank
-              ? `<span class="pill pill-ok">UNFORMATTED</span>`
-              : `<span class="pill pill-muted">${esc(d.fstype || "DISK")}</span>`;
+        const roleTag = `${mfsRolePills(d)} ${mediaPill(d)}`;
         const evacTag = d.is_evacuating ? `<span class="pill pill-warn">EVAC</span>` : "";
         return `
           <div class="drive-card ${d.health_status} ${d.is_evacuating ? "evacuating" : ""}" data-dev="${esc(d.dev)}">
@@ -334,9 +347,9 @@
       $("#drives-table-body").innerHTML = list.map((d) => `
         <tr class="clickable" data-dev="${esc(d.dev)}">
           <td>${statusPill(d.health_status)} ${d.is_evacuating ? '<span class="pill pill-warn">EVAC</span>' : ""}</td>
-          <td class="mono"><b>/dev/${esc(d.dev)}</b><br/><span class="muted">${fmtBytes(d.size_bytes)} • ${esc(d.tran.toUpperCase())}</span></td>
+          <td class="mono"><b>/dev/${esc(d.dev)}</b> ${mediaPill(d)}<br/><span class="muted">${fmtBytes(d.size_bytes)} • ${esc(d.tran.toUpperCase())}</span></td>
           <td>${esc(d.model)}<br/><span class="mono muted">${esc(d.serial || "—")}</span></td>
-          <td>${d.is_mfs ? `<span class="pill pill-accent">MFS :${d.mfs?.port ?? "?"}</span>` : `<span class="pill pill-muted">${esc(d.role)}</span>`}</td>
+          <td>${mfsRolePills(d)}</td>
           <td>${tempHtml(d)}</td>
           <td>${heliumHtml(d)}</td>
           <td>${smartSummary(d.smart)}</td>
@@ -375,7 +388,7 @@
                 <strong class="mono">/dev/${esc(d.dev)}</strong>
                 <span>${fmtBytes(d.size_bytes)}</span>
                 <span>${esc(d.model)}</span>
-                ${badge} ${usbBadge} ${statusPill(d.health_status)}
+                ${mediaPill(d)} ${badge} ${usbBadge} ${statusPill(d.health_status)}
               </div>
               <div class="muted mono" style="margin-top:3px;">
                 Serial: ${esc(d.serial || "N/A")} • Suggested ID: ${esc(d.suggested_name)}
@@ -394,29 +407,86 @@
       }).join("");
     }
 
+    // MooseFS Storage Classes & Pools Card
+    const scCard = $("#mfs-sclass-card");
+    if (isMfs && snap.moosefs?.available) {
+      scCard.classList.remove("hidden");
+      const sclasses = snap.moosefs.storage_classes || [];
+      const scWrap = $("#mfs-sclass-table-wrap");
+      if (!sclasses.length) {
+        scWrap.innerHTML = `<div class="muted">No storage classes reported (connect to MooseFS master or click '+ Create Storage Class').</div>`;
+      } else {
+        scWrap.innerHTML = `
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>ID</th><th>Class</th><th>Mode</th><th>Keep Rule</th><th>Files / Dirs</th></tr></thead>
+              <tbody>
+                ${sclasses.map((sc) => `
+                  <tr>
+                    <td class="mono muted">${sc.id}</td>
+                    <td class="mono"><b>${esc(sc.name)}</b></td>
+                    <td><span class="pill pill-muted">${esc(sc.mode)}</span></td>
+                    <td class="mono"><span class="pill pill-accent">${esc(sc.keep_expr || "—")}</span> <span class="muted">${esc(sc.keep_desc || "")}</span></td>
+                    <td class="mono muted">${(sc.files || 0).toLocaleString()} / ${(sc.dirs || 0).toLocaleString()}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        `;
+      }
+
+      const localCfgs = Object.values(snap.moosefs.local_configs || {});
+      const pooled = localCfgs.filter((c) => c.is_pooled || c.disk_count > 1);
+      const labeled = localCfgs.filter((c) => c.live_labels && c.live_labels !== "-");
+      $("#mfs-pools-summary").innerHTML = `
+        <div class="row-gap">
+          <span class="pill pill-accent">${localCfgs.length} Local Chunkserver(s)</span>
+          <span class="pill ${pooled.length ? "pill-ok" : "pill-muted"}">${pooled.length} Multi-Drive Pool(s)</span>
+          <span class="pill ${labeled.length ? "pill-purple" : "pill-muted"}">${labeled.length} Labeled (SSD/NVMe/Tier)</span>
+        </div>
+        ${pooled.length ? `<div class="muted mono" style="margin-top:5px;">Pools: ${pooled.map((p) => `${esc(p.id)} (:${p.port}, ${p.disk_count} drives${p.live_labels && p.live_labels !== "-" ? `, LABELS=${esc(p.live_labels)}` : ""})`).join(" • ")}</div>` : ""}
+      `;
+
+      const csSel = $("#cs-labels-select");
+      const sortedCfgs = [...localCfgs].sort((a, b) => ((b.is_pooled ? 1 : 0) - (a.is_pooled ? 1 : 0)) || ((a.port || 0) - (b.port || 0)));
+      setSelectOptionsPreserving(
+        csSel,
+        sortedCfgs.map((c) => ({
+          value: c.id,
+          label: `${c.id} (:${c.port ?? "?"} • ${c.disk_count}d${c.is_pooled ? " POOL" : ""} • Labels: ${c.live_labels || "-"})`,
+        })),
+        "No local chunkserver configs found"
+      );
+    } else {
+      scCard.classList.add("hidden");
+    }
+
     const q = state.mgmtSearch.trim().toLowerCase();
     const managed = (snap.drives || []).filter((d) => {
       if (!q) return true;
-      return [d.dev, d.model, d.serial, d.mfs_id, d.mfs?.port, d.primary_mount, d.sas?.phy].join(" ").toLowerCase().includes(q);
+      return [d.dev, d.model, d.serial, d.mfs_id, d.mfs?.cs_id, d.mfs?.labels, d.mfs?.port, d.primary_mount, d.sas?.phy].join(" ").toLowerCase().includes(q);
     });
 
     $("#mgmt-table-body").innerHTML = managed.map((d) => {
+      const csId = d.mfs?.cs_id || d.mfs?.id || "";
+      const mp = d.mfs?.mount_path || d.primary_mount || "";
       const mfsBtns = d.is_mfs ? `
-        ${!d.is_evacuating ? `<button class="btn btn-sm btn-warn" onclick="window.__ddEvacuate('${esc(d.mfs.id)}','${esc(d.dev)}')">Evacuate</button>` : ""}
-        ${d.is_evacuating ? `<button class="btn btn-sm ${d.mfs.rem_status === "READY" ? "btn-ok" : ""}" onclick="window.__ddRetire('${esc(d.mfs.id)}')">Retire${d.mfs.rem_status === "READY" ? " (READY)" : ""}</button>` : ""}
-        <button class="btn btn-sm" onclick="window.__ddCsCtl('${esc(d.mfs.id)}','reload')">Reload CS</button>
+        ${!d.is_evacuating ? `<button class="btn btn-sm btn-warn" onclick="window.__ddEvacuate('${esc(d.mfs.id)}','${esc(d.dev)}','${esc(csId)}','${esc(mp)}')">Evacuate</button>` : ""}
+        ${d.is_evacuating ? `<button class="btn btn-sm ${d.mfs.rem_status === "READY" ? "btn-ok" : ""}" onclick="window.__ddRetire('${esc(d.mfs.id)}','${esc(csId)}','${esc(mp)}')">Retire${d.mfs.rem_status === "READY" ? " (READY)" : ""}</button>` : ""}
+        <button class="btn btn-sm" onclick="window.__ddCsCtl('${esc(csId)}','reload')">Reload CS</button>
       ` : (!d.is_system && d.primary_mount ? `<button class="btn btn-sm btn-warn" onclick="window.__ddUnmount('${esc(d.primary_mount)}','${esc(d.dev)}')">Unmount</button>` : "");
 
       return `
         <tr>
           <td>${statusPill(d.health_status)}</td>
           <td>
-            <b class="mono">/dev/${esc(d.dev)}</b> <span class="muted">${fmtBytes(d.size_bytes)}</span><br/>
+            <b class="mono">/dev/${esc(d.dev)}</b> ${mediaPill(d)} <span class="muted">${fmtBytes(d.size_bytes)}</span><br/>
             <span class="muted">${esc(d.model)} • ${esc(d.serial || "—")}</span>
           </td>
           <td class="mono">
-            ${d.is_mfs ? `<span class="pill pill-accent">MFS :${d.mfs.port ?? "?"}</span>` : (d.is_system ? '<span class="pill pill-purple">SYSTEM</span>' : `<span class="pill pill-muted">${esc(d.role)}</span>`)}<br/>
-            <span class="muted">${esc(d.mfs?.mount_path || d.primary_mount || "unmounted")}</span>
+            ${mfsRolePills(d)}<br/>
+            <span class="muted">${esc(mp || "unmounted")}</span>
           </td>
           <td>${tempHtml(d)} / ${heliumHtml(d)}</td>
           <td class="mono">${d.is_mfs ? `${esc(d.mfs.status || "ok")}${d.is_evacuating ? `<br/><span class="muted">${esc(d.mfs.rem_status)} (${d.mfs.rem_chunks.toLocaleString()} ch)</span>` : ""}` : '<span class="muted">—</span>'}</td>
@@ -504,7 +574,8 @@
     body.innerHTML = `
       <div class="row-gap" style="margin-bottom:10px;">
         ${statusPill(d.health_status)}
-        ${d.is_mfs ? `<span class="pill pill-accent">MooseFS Port ${d.mfs.port}</span>` : `<span class="pill pill-muted">${esc(d.role)}</span>`}
+        ${mediaPill(d)}
+        ${mfsRolePills(d)}
         ${d.is_evacuating ? `<span class="pill pill-warn">Evacuating (${esc(d.mfs.rem_status)})</span>` : ""}
         ${heliumHtml(d)}
         ${tempHtml(d)}
@@ -523,8 +594,8 @@
       <div class="row-gap" style="margin-bottom:12px;">
         <button class="btn btn-sm btn-accent" id="btn-drawer-smart">Poll Live smartctl -a</button>
         <button class="btn btn-sm" id="btn-drawer-selftest">Run Short SMART Test</button>
-        ${d.is_mfs && !d.is_evacuating ? `<button class="btn btn-sm btn-warn" onclick="window.__ddEvacuate('${esc(d.mfs.id)}','${esc(d.dev)}')">Evacuate Drive</button>` : ""}
-        ${d.is_mfs && d.is_evacuating ? `<button class="btn btn-sm btn-ok" onclick="window.__ddRetire('${esc(d.mfs.id)}')">Retire Drive</button>` : ""}
+        ${d.is_mfs && !d.is_evacuating ? `<button class="btn btn-sm btn-warn" onclick="window.__ddEvacuate('${esc(d.mfs.id)}','${esc(d.dev)}','${esc(d.mfs.cs_id || d.mfs.id)}','${esc(d.mfs.mount_path || '')}')">Evacuate Drive</button>` : ""}
+        ${d.is_mfs && d.is_evacuating ? `<button class="btn btn-sm btn-ok" onclick="window.__ddRetire('${esc(d.mfs.id)}','${esc(d.mfs.cs_id || d.mfs.id)}','${esc(d.mfs.mount_path || '')}')">Retire Drive</button>` : ""}
         ${!d.is_mfs && !d.is_system ? `<button class="btn btn-sm btn-accent" onclick="window.__ddOpenAddModal('${esc(d.dev)}')">Add / Mount Drive...</button>` : ""}
       </div>
       <h3 style="margin:6px 0 4px;font-size:13px;">Full SMART Report</h3>
@@ -543,24 +614,76 @@
   }
 
   // --- Add Drive Wizard Modal ---
+  let _addModalDrive = null;
+
   function openAddModal(dev) {
     const snap = state.snap;
     const d = snap?.drives?.find((x) => x.dev === dev);
     if (!d) return;
+    _addModalDrive = d;
     const isMfs = snap.mode_effective === "moosefs";
+    const isNvme = d.media_type === "nvme";
+    const isSsd = d.media_type === "ssd";
+    const isSolidState = isNvme || isSsd;
     const form = $("#add-drive-form");
 
     $("#add-modal-title").textContent = `Add Drive — /dev/${d.dev}`;
-    $("#add-modal-sub").textContent = `${d.model} • ${fmtBytes(d.size_bytes)} • Serial: ${d.serial || "N/A"}`;
+    $("#add-modal-sub").textContent = `${d.model} • ${fmtBytes(d.size_bytes)} • ${d.tran.toUpperCase()} (${(d.media_type || "hdd").toUpperCase()}) • Serial: ${d.serial || "N/A"}`;
     form.device.value = d.path;
     form.target.value = isMfs ? "moosefs" : "standalone";
     form.target.querySelector('option[value="moosefs"]').disabled = !isMfs;
     form.action.value = d.is_blank ? "format" : "adopt";
+    form.cs_mode.value = "dedicated";
+    form.pool_name.value = isNvme ? "nvme-pool" : (isSsd ? "ssd-pool" : "hdd-pool");
     form.drive_id.value = d.suggested_name;
     form.port.value = snap.moosefs?.next_free_port || 9584;
     const sfx = (d.serial || d.dev).replace(/[^A-Za-z0-9]/g, "").slice(-8);
     form.label.value = (isMfs ? `MFS_${sfx}` : `DRV_${sfx}`).slice(0, 12);
     form.mount_path.value = d.primary_mount || (isMfs ? `${snap.config.mfs_mount_base}/${d.suggested_name}` : `/mnt/${d.suggested_name}`);
+    form.mfs_client_mount.value = snap.config?.mfs_client_mount || "/mnt/mfs";
+
+    // Populate existing chunkservers dropdown (pooled & labeled first!)
+    const localCfgs = Object.values(snap.moosefs?.local_configs || {});
+    localCfgs.sort((a, b) => {
+      const aMatch = (isNvme && (a.live_labels || "").includes("N")) || (isSsd && (a.live_labels || "").includes("S"));
+      const bMatch = (isNvme && (b.live_labels || "").includes("N")) || (isSsd && (b.live_labels || "").includes("S"));
+      return (bMatch - aMatch) || ((b.is_pooled ? 1 : 0) - (a.is_pooled ? 1 : 0)) || ((a.port || 0) - (b.port || 0));
+    });
+    setSelectOptionsPreserving(
+      $("#add-pool-cs-select"),
+      localCfgs.map((c) => ({
+        value: c.id,
+        label: `${c.id} (:${c.port ?? "?"} • ${c.disk_count} drive${c.disk_count === 1 ? "" : "s"}${c.is_pooled ? " POOL" : ""} • Labels: ${c.live_labels || "-"})`,
+      })),
+      "No existing chunkservers found"
+    );
+
+    // Media badge & smart SSD/NVMe storage class defaults
+    const mBadge = $("#add-media-badge");
+    if (isNvme) {
+      mBadge.className = "pill pill-purple";
+      mBadge.textContent = "NVMe SSD Detected";
+      form.labels.value = "N";
+      form.sclass_create.checked = true;
+      form.sclass_name.value = "nvme";
+      form.sclass_keep.value = "N";
+    } else if (isSsd) {
+      mBadge.className = "pill pill-ok";
+      mBadge.textContent = "SATA/SAS SSD Detected";
+      form.labels.value = "S";
+      form.sclass_create.checked = true;
+      form.sclass_name.value = "ssd";
+      form.sclass_keep.value = "S";
+    } else {
+      mBadge.className = "pill pill-muted";
+      mBadge.textContent = "Spinning HDD";
+      form.labels.value = "";
+      form.sclass_create.checked = false;
+      form.sclass_name.value = "";
+      form.sclass_keep.value = "";
+    }
+    form.sclass_mode.value = "strict";
+
     $("#add-confirm-input").value = "";
     $("#add-output").classList.add("hidden");
     $("#add-output").textContent = "";
@@ -574,10 +697,37 @@
     const form = $("#add-drive-form");
     const isMfs = form.target.value === "moosefs";
     const isFormat = form.action.value === "format";
+    const csMode = form.cs_mode.value;
+    const isPoolExisting = isMfs && csMode === "pool-existing";
+    const isPoolNew = isMfs && csMode === "pool-new";
+    const sclassOn = isMfs && form.sclass_create.checked;
+
     $$(".mfs-only-field").forEach((el) => el.classList.toggle("hidden", !isMfs));
+    $$(".mfs-new-cs-field").forEach((el) => el.classList.toggle("hidden", !isMfs || isPoolExisting));
+    $("#wrap-pool-existing").classList.toggle("hidden", !isPoolExisting);
+    $("#wrap-pool-new").classList.toggle("hidden", !isPoolNew);
+    $$(".sclass-sub-field").forEach((el) => el.classList.toggle("hidden", !sclassOn));
+
     $("#wrap-fstype").classList.toggle("hidden", !isFormat);
     $("#wrap-label").classList.toggle("hidden", !isFormat);
     $("#wrap-confirm-format").classList.toggle("hidden", !isFormat);
+
+    // Helpful pool mixing guidance for SSD/NVMe drives
+    const hintEl = $("#add-pool-hint");
+    if (isPoolExisting && _addModalDrive) {
+      const selId = form.pool_cs_id.value;
+      const targetCs = state.snap?.moosefs?.local_configs?.[selId];
+      const lbls = targetCs?.live_labels && targetCs.live_labels !== "-" ? targetCs.live_labels : "";
+      if ((_addModalDrive.media_type === "ssd" || _addModalDrive.media_type === "nvme") && !lbls) {
+        hintEl.innerHTML = `<span style="color:#fbbf24">Note: '${esc(selId)}' currently has no LABELS (likely HDD). MooseFS labels apply per-chunkserver — to isolate this SSD/NVMe into its own storage class, use <b>Dedicated</b>, <b>New Pool (ssd-pool/nvme-pool)</b>, or an SSD/NVMe-labeled chunkserver.</span>`;
+      } else if (targetCs) {
+        hintEl.textContent = `Appends mount path to ${targetCs.hdd_cfg} and reloads chunkserver :${targetCs.port} with zero downtime for existing drives.`;
+      } else {
+        hintEl.textContent = "";
+      }
+    } else {
+      hintEl.textContent = "";
+    }
   }
 
   function closeAddModal() {
@@ -598,6 +748,15 @@
       device: form.device.value,
       target: form.target.value,
       action: form.action.value,
+      cs_mode: form.cs_mode.value,
+      pool_cs_id: form.pool_cs_id.value,
+      pool_name: form.pool_name.value.trim(),
+      labels: form.labels.value.trim(),
+      sclass_create: form.sclass_create.checked,
+      sclass_name: form.sclass_name.value.trim(),
+      sclass_keep: form.sclass_keep.value.trim(),
+      sclass_mode: form.sclass_mode.value,
+      mfs_client_mount: form.mfs_client_mount.value.trim(),
       fstype: form.fstype.value,
       label: form.label.value,
       drive_id: form.drive_id.value,
@@ -613,6 +772,35 @@
     outEl.textContent = dryRun ? "Generating dry-run preview..." : "Executing (authenticate via pkexec if prompted)...";
     const res = await postJson("/api/actions/add-drive", payload);
     outEl.textContent = formatActionResult(res);
+  }
+
+  // --- Create Storage Class Modal ---
+  function openSclassModal() {
+    $("#sc-mount").value = state.snap?.config?.mfs_client_mount || "/mnt/mfs";
+    $("#sclass-output").classList.add("hidden");
+    $("#sclass-output").textContent = "";
+    $("#sclass-modal").classList.remove("hidden");
+    $("#drawer-backdrop").classList.remove("hidden");
+  }
+  function closeSclassModal() {
+    $("#sclass-modal").classList.add("hidden");
+    if (!state.drawerDev) $("#drawer-backdrop").classList.add("hidden");
+  }
+  async function submitSclass(dryRun) {
+    const f = $("#sclass-form");
+    const out = $("#sclass-output");
+    out.classList.remove("hidden");
+    out.textContent = dryRun ? "Generating dry-run preview..." : "Creating storage class (authenticate via pkexec if prompted)...";
+    const res = await postJson("/api/actions/sclass", {
+      action: "create",
+      name: f.name.value.trim(),
+      keep_expr: f.keep_expr.value.trim(),
+      labels_mode: f.labels_mode.value,
+      mfs_client_mount: f.mfs_client_mount.value.trim(),
+      desc: f.desc.value.trim(),
+      dry_run: dryRun,
+    });
+    out.textContent = formatActionResult(res);
   }
 
   // --- Confirmation Modal (Evacuate / Retire / Unmount) ---
@@ -1018,7 +1206,7 @@
   function syncSettingsForm(cfg) {
     if (_settingsLoaded || !cfg) return;
     const form = $("#settings-form");
-    for (const k of ["mode", "master_host", "poll_interval_sec", "listen_host", "temp_warn_c", "temp_crit_c", "helium_warn", "helium_crit"]) {
+    for (const k of ["mode", "master_host", "mfs_client_mount", "poll_interval_sec", "listen_host", "temp_warn_c", "temp_crit_c", "helium_warn", "helium_crit"]) {
       if (form[k] !== undefined && cfg[k] !== undefined) form[k].value = cfg[k];
     }
     _settingsLoaded = true;
@@ -1027,19 +1215,19 @@
   // --- Global action hooks for inline buttons ---
   window.__ddOpenDrawer = openDrawer;
   window.__ddOpenAddModal = openAddModal;
-  window.__ddEvacuate = (driveId, dev) => openConfirmModal({
+  window.__ddEvacuate = (driveId, dev, csId = "", mountPath = "") => openConfirmModal({
     title: `Evacuate MooseFS Drive — ${driveId}`,
-    desc: `Marks ${driveId} (/dev/${dev}) with '*' and reloads its chunkserver so MooseFS replicates all chunks onto remaining drives.`,
+    desc: `Marks ONLY ${driveId} (/dev/${dev}) with '*' in its chunkserver (${csId || driveId}) and reloads so MooseFS replicates its chunks onto remaining drives.`,
     token: dev,
     endpoint: "/api/actions/evacuate",
-    payload: { drive_id: driveId },
+    payload: { drive_id: driveId, cs_id: csId, mount_path: mountPath },
   });
-  window.__ddRetire = (driveId) => openConfirmModal({
+  window.__ddRetire = (driveId, csId = "", mountPath = "") => openConfirmModal({
     title: `Retire MooseFS Drive — ${driveId}`,
-    desc: `Verifies reg=0 & READY, stops chunkserver, unmounts, backs up & comments /etc/fstab, and moves configs to /etc/mfs/retired/.`,
+    desc: `Verifies READY status, removes/reloads if pooled (or stops & archives if dedicated), unmounts, and backs up & comments /etc/fstab.`,
     token: driveId.slice(-8),
     endpoint: "/api/actions/retire",
-    payload: { drive_id: driveId },
+    payload: { drive_id: driveId, cs_id: csId, mount_path: mountPath },
   });
   window.__ddUnmount = (mountPath, dev) => openConfirmModal({
     title: `Unmount Standalone Drive — /dev/${dev}`,
@@ -1162,6 +1350,7 @@
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       if (!$("#add-modal").classList.contains("hidden")) closeAddModal();
+      else if (!$("#sclass-modal").classList.contains("hidden")) closeSclassModal();
       else if (!$("#confirm-modal").classList.contains("hidden")) closeConfirmModal();
       else if (state.drawerDev) closeDrawer();
       else if (document.body.classList.contains("kiosk")) setKiosk(false);
@@ -1216,7 +1405,7 @@
   };
 
   $("#drawer-close").onclick = closeDrawer;
-  $("#drawer-backdrop").onclick = () => { closeAddModal(); closeConfirmModal(); closeDrawer(); };
+  $("#drawer-backdrop").onclick = () => { closeAddModal(); closeSclassModal(); closeConfirmModal(); closeDrawer(); };
   $("#add-modal-close").onclick = closeAddModal;
   $("#add-target").onchange = () => {
     updateAddModalVisibility();
@@ -1227,8 +1416,71 @@
       : `/mnt/${id}`;
   };
   $("#add-action").onchange = updateAddModalVisibility;
+  $("#add-cs-mode").onchange = updateAddModalVisibility;
+  $("#add-pool-cs-select").onchange = updateAddModalVisibility;
+  $("#add-sclass-create").onchange = updateAddModalVisibility;
+  $$("[data-addlbl]").forEach((btn) => btn.addEventListener("click", () => {
+    const val = btn.dataset.addlbl;
+    const form = $("#add-drive-form");
+    form.labels.value = val;
+    if (val === "S") {
+      form.sclass_create.checked = true;
+      form.sclass_name.value = "ssd";
+      form.sclass_keep.value = "S";
+    } else if (val === "N") {
+      form.sclass_create.checked = true;
+      form.sclass_name.value = "nvme";
+      form.sclass_keep.value = "N";
+    } else if (val === "S,N") {
+      form.sclass_create.checked = true;
+      form.sclass_name.value = "nvme_ssd";
+      form.sclass_keep.value = "N,S";
+    } else if (!val) {
+      form.sclass_create.checked = false;
+    }
+    updateAddModalVisibility();
+  }));
   $("#btn-add-preview").onclick = () => submitAddDrive(true);
   $("#add-drive-form").addEventListener("submit", (e) => { e.preventDefault(); submitAddDrive(false); });
+
+  // Storage Class modal & Chunkserver Labels form wiring
+  $("#btn-open-sclass-modal").onclick = openSclassModal;
+  $("#sclass-modal-close").onclick = closeSclassModal;
+  $$("[data-scpreset]").forEach((btn) => btn.addEventListener("click", () => {
+    const map = {
+      "ssd-1": ["ssd", "S", "strict", "SSD storage class (1 copy on label S)"],
+      "ssd-2": ["ssd_2cp", "2S", "strict", "SSD redundant storage class (2 copies on label S)"],
+      "nvme-1": ["nvme", "N", "strict", "NVMe storage class (1 copy on label N)"],
+      "nvme-2": ["nvme_2cp", "2N", "strict", "NVMe redundant storage class (2 copies on label N)"],
+    };
+    const p = map[btn.dataset.scpreset];
+    if (!p) return;
+    $("#sc-name").value = p[0];
+    $("#sc-keep").value = p[1];
+    $("#sc-mode").value = p[2];
+    $("#sc-desc").value = p[3];
+  }));
+  $("#btn-sc-dry").onclick = () => submitSclass(true);
+  $("#sclass-form").addEventListener("submit", (e) => { e.preventDefault(); submitSclass(false); });
+
+  $$("[data-cslbl]").forEach((btn) => btn.addEventListener("click", () => {
+    $("#cs-labels-input").value = btn.dataset.cslbl;
+  }));
+  async function submitCsLabels(dryRun) {
+    const csId = $("#cs-labels-select").value;
+    if (!csId) return;
+    const out = $("#cs-labels-out");
+    out.classList.remove("hidden");
+    out.textContent = dryRun ? "Generating preview..." : "Updating LABELS & reloading chunkserver...";
+    const res = await postJson("/api/actions/chunkserver-labels", {
+      cs_id: csId,
+      labels: $("#cs-labels-input").value.trim(),
+      dry_run: dryRun,
+    });
+    out.textContent = formatActionResult(res);
+  }
+  $("#btn-cslbl-dry").onclick = () => submitCsLabels(true);
+  $("#cs-labels-form").addEventListener("submit", (e) => { e.preventDefault(); submitCsLabels(false); });
 
   $("#confirm-close").onclick = closeConfirmModal;
   $("#confirm-cancel").onclick = closeConfirmModal;
@@ -1252,6 +1504,7 @@
     const body = {
       mode: f.mode.value,
       master_host: f.master_host.value.trim(),
+      mfs_client_mount: f.mfs_client_mount.value.trim(),
       poll_interval_sec: Number(f.poll_interval_sec.value),
       listen_host: f.listen_host.value,
       temp_warn_c: Number(f.temp_warn_c.value),

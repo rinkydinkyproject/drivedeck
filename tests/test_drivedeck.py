@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 
 from drivedeck import __version__
 from drivedeck.collectors.firmware import collect_firmware_inventory
+from drivedeck.collectors.moosefs import build_local_mount_index, parse_local_mfs_configs
 from drivedeck.collectors.smart import evaluate_drive_health, parse_smartctl_output
 from drivedeck.config import DEFAULT_CONFIG
 from drivedeck.server import DriveDeckApp
@@ -92,6 +93,87 @@ SMART overall-health self-assessment test result: PASSED
             )
         finally:
             Path(fw_path).unlink(missing_ok=True)
+
+    def test_pooled_chunkserver_parsing_and_dry_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc = Path(td)
+            hdd_cfg = etc / "mfshdd-ssd-pool.cfg"
+            hdd_cfg.write_text("/mnt/mfsdrvs/ssd1\n*/mnt/mfsdrvs/ssd2\n")
+            cs_cfg = etc / "mfschunkserver-ssd-pool.cfg"
+            cs_cfg.write_text(
+                f"MASTER_HOST = 127.0.0.1\n"
+                f"CSSERV_LISTEN_PORT = 9600\n"
+                f"HDD_CONF_FILENAME = {hdd_cfg}\n"
+                f"LABELS = S\n"
+            )
+            cfgs = parse_local_mfs_configs(str(etc))
+            self.assertIn("ssd-pool", cfgs)
+            self.assertTrue(cfgs["ssd-pool"]["is_pooled"])
+            self.assertEqual(cfgs["ssd-pool"]["disk_count"], 2)
+            self.assertEqual(cfgs["ssd-pool"]["labels"], "S")
+
+            mounts = build_local_mount_index(cfgs)
+            self.assertFalse(mounts["/mnt/mfsdrvs/ssd1"]["marked_removal"])
+            self.assertTrue(mounts["/mnt/mfsdrvs/ssd2"]["marked_removal"])
+
+            # Pool-safe evacuate dry-run preserves sibling drive
+            p_ev = subprocess.run(
+                [
+                    sys.executable, str(HELPER), "evacuate-drive",
+                    "--drive-id", "ssd1", "--cs-id", "ssd-pool",
+                    "--mount-path", "/mnt/mfsdrvs/ssd1",
+                    "--mfs-etc-dir", str(etc), "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            self.assertEqual(p_ev.returncode, 0, msg=p_ev.stdout)
+            ev_json = json.loads(p_ev.stdout)
+            self.assertTrue(ev_json["ok"])
+            self.assertTrue(any("preserving 1 sibling drive" in step for step in ev_json["plan"]))
+
+            # Pool-safe retire dry-run reloads instead of stopping whole chunkserver
+            p_ret = subprocess.run(
+                [
+                    sys.executable, str(HELPER), "retire-drive",
+                    "--drive-id", "ssd2", "--cs-id", "ssd-pool",
+                    "--mount-path", "/mnt/mfsdrvs/ssd2",
+                    "--mfs-etc-dir", str(etc), "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            self.assertEqual(p_ret.returncode, 0, msg=p_ret.stdout)
+            ret_json = json.loads(p_ret.stdout)
+            self.assertTrue(ret_json["ok"])
+            self.assertTrue(any("keeping 1 sibling drive" in step for step in ret_json["plan"]))
+
+            # Label update dry-run
+            p_lbl = subprocess.run(
+                [
+                    sys.executable, str(HELPER), "chunkserver-labels",
+                    "--cs-id", "ssd-pool", "--labels", "S,N",
+                    "--mfs-etc-dir", str(etc), "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            self.assertEqual(p_lbl.returncode, 0, msg=p_lbl.stdout)
+            lbl_json = json.loads(p_lbl.stdout)
+            self.assertTrue(lbl_json["ok"])
+            self.assertTrue(any("LABELS = S,N" in step for step in lbl_json["plan"]))
+
+            # Storage class create dry-run
+            p_sc = subprocess.run(
+                [
+                    sys.executable, str(HELPER), "sclass-manage",
+                    "--action", "create", "--name", "nvme",
+                    "--keep-expr", "N", "--labels-mode", "strict",
+                    "--mfs-client-mount", "/mnt/mfs", "--dry-run",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            self.assertEqual(p_sc.returncode, 0, msg=p_sc.stdout)
+            sc_json = json.loads(p_sc.stdout)
+            self.assertTrue(sc_json["ok"])
+            self.assertTrue(any("mfsscadmin create" in step and "-K N" in step for step in sc_json["plan"]))
 
 
 class TestDriveDeckServer(AioHTTPTestCase):

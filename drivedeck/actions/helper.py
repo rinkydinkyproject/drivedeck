@@ -324,6 +324,109 @@ def cmd_smart_selftest(args: argparse.Namespace) -> None:
     emit(rc == 0, f"SMART {args.test_type} self-test on {dev_real}", device=dev_real, output=out)
 
 
+def normalize_mfs_labels(raw: str) -> str:
+    """Validate & normalize MooseFS chunkserver labels (comma-separated single letters A-Z)."""
+    if not raw or not raw.strip():
+        return ""
+    tokens = [t.strip().upper() for t in re.split(r"[,;\s]+", raw.strip()) if t.strip()]
+    seen: list[str] = []
+    for t in tokens:
+        if len(t) != 1 or not ("A" <= t <= "Z"):
+            emit(False, f"Invalid MooseFS label '{t}'. Labels must be single letters A-Z separated by commas (e.g. S, N, or S,N).")
+        if t not in seen:
+            seen.append(t)
+    return ",".join(seen)
+
+
+def validate_sclass_name(name: str) -> str:
+    if not name or not re.match(r"^[A-Za-z0-9_.:+-]{1,32}$", name):
+        emit(False, f"Invalid MooseFS storage class name: '{name}' (use letters, digits, _, -, +, .)")
+    return name
+
+
+def validate_sclass_expr(expr: str) -> str:
+    clean = expr.strip()
+    if not clean or not re.match(r"^[A-Za-z0-9,*+()|&!@_-]{1,64}$", clean):
+        emit(False, f"Invalid MooseFS storage class label expression: '{expr}' (examples: S, 2S, N, 2N, S,H)")
+    return clean
+
+
+def resolve_cs_files(mfs_etc_dir: str, cs_id: str) -> tuple[Path, Path, int | None, str]:
+    """Return (cs_cfg_path, hdd_cfg_path, port, labels) for a chunkserver ID ('default' or named)."""
+    etc = Path(mfs_etc_dir or "/etc/mfs")
+    if cs_id == "default":
+        cs_cfg = etc / "mfschunkserver.cfg"
+        hdd_cfg = etc / "mfshdd.cfg"
+    else:
+        validate_safe_id(cs_id)
+        cs_cfg = etc / f"mfschunkserver-{cs_id}.cfg"
+        hdd_cfg = etc / f"mfshdd-{cs_id}.cfg"
+
+    port: int | None = None
+    labels = ""
+    if cs_cfg.is_file():
+        for line in cs_cfg.read_text(errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = [x.strip() for x in s.split("=", 1)]
+            if k == "HDD_CONF_FILENAME" and v:
+                hdd_cfg = Path(v)
+            elif k == "CSSERV_LISTEN_PORT" and v.isdigit():
+                port = int(v)
+            elif k == "LABELS":
+                labels = v
+    if cs_id == "default" and port is None:
+        port = 9422
+    return cs_cfg, hdd_cfg, port, labels
+
+
+def update_cs_labels_in_cfg(cs_cfg: Path, new_labels: str, logs: list[str]) -> bool:
+    """Safely update or set LABELS = <new_labels> in a chunkserver config file (with backup)."""
+    text = cs_cfg.read_text(errors="ignore")
+    lines = text.splitlines(keepends=True)
+    replaced = False
+    out: list[str] = []
+    for line in lines:
+        s = line.strip()
+        if not s.startswith("#") and re.match(r"^LABELS\s*=", s):
+            if new_labels:
+                out.append(f"LABELS = {new_labels}\n")
+            else:
+                out.append("# LABELS = \n")
+            replaced = True
+        else:
+            out.append(line)
+    if not replaced and new_labels:
+        if out and not out[-1].endswith("\n"):
+            out[-1] = out[-1] + "\n"
+        out.append(f"LABELS = {new_labels}\n")
+    new_text = "".join(out)
+    if new_text == text:
+        return False
+    ts = time.strftime("%Y-%m-%d_%H%M%S")
+    bak = Path(f"{cs_cfg}.bak.{ts}")
+    shutil.copy2(cs_cfg, bak)
+    cs_cfg.write_text(new_text)
+    logs.append(f"Backed up {cs_cfg.name} -> {bak.name} and set LABELS = {new_labels or '(none)'}")
+    return True
+
+
+def build_sclass_create_cmd(
+    client_mount: str,
+    sclass_name: str,
+    keep_expr: str,
+    labels_mode: str = "strict",
+    desc: str = "",
+) -> list[str]:
+    mode_flag = {"strict": "s", "default": "d", "loose": "l"}.get((labels_mode or "strict").lower(), "s")
+    cmd = ["mfsscadmin", "create", "-M", client_mount, "-K", keep_expr, "-m", mode_flag]
+    if desc:
+        cmd.extend(["-c", desc])
+    cmd.append(sclass_name)
+    return cmd
+
+
 def cmd_add_drive(args: argparse.Namespace) -> None:
     dev_real = validate_dev(args.device)
     protected = is_protected_disk(dev_real)
@@ -332,6 +435,7 @@ def cmd_add_drive(args: argparse.Namespace) -> None:
 
     target_mode = args.target  # "moosefs" | "standalone"
     action = args.action       # "format" | "adopt"
+    cs_mode = args.cs_mode     # "dedicated" | "pool-existing" | "pool-new"
     fstype = (args.fstype or "xfs").lower()
     if action == "format" and fstype not in ALLOWED_FS:
         emit(False, f"Unsupported filesystem '{fstype}' (allowed: xfs, ext4, btrfs)")
@@ -363,12 +467,58 @@ def cmd_add_drive(args: argparse.Namespace) -> None:
     mfs_etc = args.mfs_etc_dir or "/etc/mfs"
     mfs_mnt_base = (args.mfs_mount_base or "/mnt/mfsdrvs").rstrip("/")
     mfs_data_base = (args.mfs_data_base or "/var/lib/mfs").rstrip("/")
+    mfs_client_mount = (args.mfs_client_mount or "/mnt/mfs").rstrip("/") or "/mnt/mfs"
     mount_path = (args.mount_path or (f"{mfs_mnt_base}/{drive_id}" if target_mode == "moosefs" else f"/mnt/{drive_id}")).rstrip("/")
 
     if not mount_path.startswith("/") or mount_path in PROTECTED_MOUNTS:
         emit(False, f"Invalid or protected mount path: {mount_path}")
 
-    port = int(args.port) if args.port else (get_next_free_port(mfs_etc) if target_mode == "moosefs" else 0)
+    labels = normalize_mfs_labels(args.labels or "")
+    sclass_name = ""
+    sclass_keep = ""
+    sclass_cmd: list[str] | None = None
+    if target_mode == "moosefs" and args.sclass_create:
+        sclass_name = validate_sclass_name((args.sclass_name or "").strip())
+        default_keep = labels.split(",")[0] if labels else "S"
+        sclass_keep = validate_sclass_expr((args.sclass_keep or default_keep).strip())
+        sclass_desc = (args.sclass_desc or f"DriveDeck {sclass_name} storage class").strip()
+        sclass_cmd = build_sclass_create_cmd(
+            mfs_client_mount, sclass_name, sclass_keep, args.sclass_mode, sclass_desc
+        )
+
+    # Resolve target chunkserver identity & config paths
+    target_cs_id = drive_id
+    cs_cfg_path: Path | None = None
+    hdd_cfg_path: Path | None = None
+    existing_cs_labels = ""
+    port = 0
+
+    if target_mode == "moosefs":
+        if cs_mode == "pool-existing":
+            pool_cs_id = (args.pool_cs_id or "").strip()
+            if not pool_cs_id:
+                emit(False, "Pool mode 'pool-existing' requires selecting an existing chunkserver (--pool-cs-id).")
+            target_cs_id = pool_cs_id
+            cs_cfg_path, hdd_cfg_path, existing_port, existing_cs_labels = resolve_cs_files(mfs_etc, target_cs_id)
+            if not cs_cfg_path.is_file():
+                emit(False, f"Selected chunkserver config does not exist: {cs_cfg_path}")
+            port = existing_port or 9422
+        elif cs_mode == "pool-new":
+            pool_name = (args.pool_name or "").strip()
+            if not pool_name:
+                emit(False, "Pool mode 'pool-new' requires a pool name (--pool-name, e.g. ssd-pool or nvme-pool).")
+            validate_safe_id(pool_name)
+            target_cs_id = pool_name
+            cs_cfg_path = Path(mfs_etc) / f"mfschunkserver-{target_cs_id}.cfg"
+            hdd_cfg_path = Path(mfs_etc) / f"mfshdd-{target_cs_id}.cfg"
+            port = int(args.port) if args.port else get_next_free_port(mfs_etc)
+        else:
+            # Dedicated per-drive chunkserver
+            target_cs_id = drive_id
+            cs_cfg_path = Path(mfs_etc) / f"mfschunkserver-{target_cs_id}.cfg"
+            hdd_cfg_path = Path(mfs_etc) / f"mfshdd-{target_cs_id}.cfg"
+            port = int(args.port) if args.port else get_next_free_port(mfs_etc)
+
     label = (args.label or f"DRV_{(serial or str(port) or os.path.basename(dev_real))[-8:]}")[:12]
     label = re.sub(r"[^A-Za-z0-9_-]", "_", label)
 
@@ -390,27 +540,45 @@ def cmd_add_drive(args: argparse.Namespace) -> None:
         plan.append(f"Pre-flight SMART & Helium check on {dev_real}")
         plan.append(f"Verify/mount existing filesystem on {dev_real} -> {mount_path} (no formatting, data preserved)")
 
-    if target_mode == "moosefs":
-        cs_cfg = f"{mfs_etc}/mfschunkserver-{drive_id}.cfg"
-        hdd_cfg = f"{mfs_etc}/mfshdd-{drive_id}.cfg"
-        data_dir = f"{mfs_data_base}/chunkserver-{drive_id}"
-        plan.append(f"chown {args.mfs_user}:{args.mfs_group} {mount_path} && mkdir -p {data_dir}")
-        plan.append(f"Write {hdd_cfg} -> {mount_path}")
-        plan.append(
-            f"Write {cs_cfg} (MASTER_HOST={args.master_host}, PORT={port}, "
-            f"LEAVE_SPACE={args.leave_space}, NICE={args.nice_level}, FSYNC={'1' if args.fsync else '0'})"
-        )
-        plan.append(f"mfschunkserver -c {cs_cfg} start")
+    if target_mode == "moosefs" and cs_cfg_path and hdd_cfg_path:
+        plan.append(f"chown {args.mfs_user}:{args.mfs_group} {mount_path}")
+        if cs_mode == "pool-existing":
+            plan.append(f"Pool into existing chunkserver '{target_cs_id}' (port {port}, config {cs_cfg_path.name})")
+            plan.append(f"Backup {hdd_cfg_path} and append mount line: {mount_path}")
+            if labels and labels != existing_cs_labels:
+                plan.append(f"Update LABELS = {labels} in {cs_cfg_path} (previous: {existing_cs_labels or 'none'})")
+            plan.append(f"mfschunkserver -c {cs_cfg_path} reload (zero-downtime reload for existing pooled drives)")
+        else:
+            data_dir = f"{mfs_data_base}/chunkserver-{target_cs_id}"
+            mode_tag = "new shared pool chunkserver" if cs_mode == "pool-new" else "dedicated per-drive chunkserver"
+            plan.append(f"Create {mode_tag} '{target_cs_id}' (DATA_PATH={data_dir})")
+            plan.append(f"Write {hdd_cfg_path} -> {mount_path}")
+            lbl_info = f", LABELS={labels}" if labels else ""
+            plan.append(
+                f"Write {cs_cfg_path} (MASTER_HOST={args.master_host}, PORT={port}{lbl_info}, "
+                f"LEAVE_SPACE={args.leave_space}, NICE={args.nice_level}, FSYNC={'1' if args.fsync else '0'})"
+            )
+            plan.append(f"mfschunkserver -c {cs_cfg_path} start")
+
+        if sclass_cmd:
+            plan.append(
+                f"Ensure MooseFS storage class '{sclass_name}' (if not already present): "
+                f"{' '.join(shlex.quote(x) for x in sclass_cmd)}"
+            )
 
     preflight = check_smart_preflight(dev_real) if os.geteuid() == 0 else None
 
     if args.dry_run:
         emit(
             True,
-            f"Dry-run plan ready for {dev_real} ({target_mode}/{action})",
+            f"Dry-run plan ready for {dev_real} ({target_mode}/{cs_mode if target_mode == 'moosefs' else 'standalone'}/{action})",
             dry_run=True,
             device=dev_real,
             drive_id=drive_id,
+            cs_id=target_cs_id if target_mode == "moosefs" else "",
+            cs_mode=cs_mode if target_mode == "moosefs" else "standalone",
+            labels=labels,
+            sclass_name=sclass_name,
             mount_path=mount_path,
             port=port,
             label=label,
@@ -437,7 +605,6 @@ def cmd_add_drive(args: argparse.Namespace) -> None:
     mount_target_dev = dev_spec
 
     if action == "format":
-        # Double-check nothing is currently mounted on this disk
         rc_m, m_out = run(["lsblk", "-no", "MOUNTPOINTS", dev_real], timeout=8)
         if rc_m == 0 and m_out.strip():
             emit(False, f"REFUSED: {dev_real} currently has active mounts ({m_out.strip()}). Unmount first!", logs=logs)
@@ -465,7 +632,6 @@ def cmd_add_drive(args: argparse.Namespace) -> None:
         if os.path.exists(part_byid):
             mount_target_dev = part_byid
         else:
-            # Fallback to kernel partition name (nvme0n1p1 vs sdx1)
             p_suffix = "p1" if os.path.basename(dev_real)[-1].isdigit() else "1"
             mount_target_dev = f"{dev_real}{p_suffix}"
 
@@ -495,10 +661,8 @@ def cmd_add_drive(args: argparse.Namespace) -> None:
                 run(["systemctl", "daemon-reload"], timeout=15)
                 logs.append(f"Added {mount_path} to /etc/fstab")
     else:
-        # Adopt existing drive/partition without formatting
         rc_fm, fm_out = run(["findmnt", "-rn", "-o", "SOURCE,OPTIONS", "--mountpoint", mount_path], timeout=8)
         if rc_fm != 0 or not fm_out.strip():
-            # Try mounting first partition or raw disk
             p_suffix = "p1" if os.path.basename(dev_real)[-1].isdigit() else "1"
             cand = f"{dev_spec}-part1" if os.path.exists(f"{dev_spec}-part1") else (f"{dev_real}{p_suffix}" if os.path.exists(f"{dev_real}{p_suffix}") else dev_spec)
             os.makedirs(mount_path, exist_ok=True)
@@ -509,120 +673,271 @@ def cmd_add_drive(args: argparse.Namespace) -> None:
         else:
             logs.append(f"Confirmed already mounted rw at {mount_path}: {fm_out.strip()}")
 
-    if target_mode == "moosefs":
-        cs_cfg = Path(mfs_etc) / f"mfschunkserver-{drive_id}.cfg"
-        hdd_cfg = Path(mfs_etc) / f"mfshdd-{drive_id}.cfg"
-        data_dir = Path(mfs_data_base) / f"chunkserver-{drive_id}"
-
-        if cs_cfg.exists() and not args.force:
-            emit(False, f"Chunkserver config already exists: {cs_cfg}", logs=logs)
-
+    if target_mode == "moosefs" and cs_cfg_path and hdd_cfg_path:
         run(["chown", f"{args.mfs_user}:{args.mfs_group}", mount_path], timeout=15)
-        data_dir.mkdir(parents=True, exist_ok=True)
-        run(["chown", "-R", f"{args.mfs_user}:{args.mfs_group}", str(data_dir)], timeout=15)
 
-        hdd_cfg.write_text(f"{mount_path}\n")
-        cs_cfg.write_text(
-            f"MASTER_HOST = {args.master_host}\n"
-            f"SYSLOG_IDENT = chunkserver-{drive_id}\n"
-            f"CSSERV_LISTEN_PORT = {port}\n"
-            f"DATA_PATH = {data_dir}\n"
-            f"HDD_CONF_FILENAME = {hdd_cfg}\n"
-            f"HDD_LEAVE_SPACE_DEFAULT = {args.leave_space}\n"
-            f"NICE_LEVEL = {args.nice_level}\n"
-            f"HDD_FSYNC_BEFORE_CLOSE = {'1' if args.fsync else '0'}\n"
-        )
-        logs.append(f"Wrote {hdd_cfg} and {cs_cfg} (port {port})")
+        if cs_mode == "pool-existing":
+            ts = time.strftime("%Y-%m-%d_%H%M%S")
+            existing_hdd_txt = hdd_cfg_path.read_text(errors="ignore") if hdd_cfg_path.is_file() else ""
+            if hdd_cfg_path.is_file():
+                bak_hdd = Path(f"{hdd_cfg_path}.bak.{ts}")
+                shutil.copy2(hdd_cfg_path, bak_hdd)
+                logs.append(f"Backed up {hdd_cfg_path.name} -> {bak_hdd.name}")
+            existing_lines = [ln.strip().lstrip("*<>").strip().rstrip("/") for ln in existing_hdd_txt.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            if mount_path not in existing_lines:
+                with open(hdd_cfg_path, "a") as fh:
+                    if existing_hdd_txt and not existing_hdd_txt.endswith("\n"):
+                        fh.write("\n")
+                    fh.write(f"{mount_path}\n")
+                logs.append(f"Appended {mount_path} to pooled {hdd_cfg_path}")
+            else:
+                logs.append(f"{mount_path} already listed in {hdd_cfg_path}")
 
-        rc, out = run(["mfschunkserver", "-c", str(cs_cfg), "start"], timeout=30)
-        logs.append(f"$ mfschunkserver -c {cs_cfg} start -> rc={rc}\n{out.strip()}")
-        if rc != 0:
-            emit(False, f"Failed to start chunkserver {cs_cfg}", logs=logs)
+            if labels and labels != existing_cs_labels:
+                update_cs_labels_in_cfg(cs_cfg_path, labels, logs)
+
+            rc_pg, _ = run(["pgrep", "-f", str(cs_cfg_path)], timeout=5)
+            cs_action = "reload" if rc_pg == 0 else "start"
+            rc, out = run(["mfschunkserver", "-c", str(cs_cfg_path), cs_action], timeout=30)
+            logs.append(f"$ mfschunkserver -c {cs_cfg_path} {cs_action} -> rc={rc}\n{out.strip()}")
+            if rc != 0:
+                emit(False, f"Failed to {cs_action} pooled chunkserver {cs_cfg_path}", logs=logs)
+        else:
+            data_dir = Path(mfs_data_base) / f"chunkserver-{target_cs_id}"
+            if cs_cfg_path.exists() and not args.force:
+                emit(False, f"Chunkserver config already exists: {cs_cfg_path}", logs=logs)
+
+            data_dir.mkdir(parents=True, exist_ok=True)
+            run(["chown", "-R", f"{args.mfs_user}:{args.mfs_group}", str(data_dir)], timeout=15)
+
+            hdd_cfg_path.write_text(f"{mount_path}\n")
+            cfg_lines = [
+                f"MASTER_HOST = {args.master_host}",
+                f"SYSLOG_IDENT = chunkserver-{target_cs_id}",
+                f"CSSERV_LISTEN_PORT = {port}",
+                f"DATA_PATH = {data_dir}",
+                f"HDD_CONF_FILENAME = {hdd_cfg_path}",
+                f"HDD_LEAVE_SPACE_DEFAULT = {args.leave_space}",
+                f"NICE_LEVEL = {args.nice_level}",
+                f"HDD_FSYNC_BEFORE_CLOSE = {'1' if args.fsync else '0'}",
+            ]
+            if labels:
+                cfg_lines.append(f"LABELS = {labels}")
+            cs_cfg_path.write_text("\n".join(cfg_lines) + "\n")
+            logs.append(f"Wrote {hdd_cfg_path} and {cs_cfg_path} (port {port}{', LABELS=' + labels if labels else ''})")
+
+            rc, out = run(["mfschunkserver", "-c", str(cs_cfg_path), "start"], timeout=30)
+            logs.append(f"$ mfschunkserver -c {cs_cfg_path} start -> rc={rc}\n{out.strip()}")
+            if rc != 0:
+                emit(False, f"Failed to start chunkserver {cs_cfg_path}", logs=logs)
+
+        # Create MooseFS Storage Class if requested
+        if sclass_cmd:
+            rc_chk, chk_out = run(["mfsscadmin", "list", "-M", mfs_client_mount, sclass_name], timeout=12)
+            already_exists = (rc_chk == 0 and any(ln.strip().split()[0] == sclass_name for ln in chk_out.splitlines() if ln.strip()))
+            if already_exists:
+                logs.append(f"Storage class '{sclass_name}' already exists on {mfs_client_mount} (kept as-is).")
+            else:
+                rc_sc, sc_out = run(sclass_cmd, timeout=20)
+                logs.append(f"$ {' '.join(shlex.quote(x) for x in sclass_cmd)} -> rc={rc_sc}\n{sc_out.strip()}")
+                if rc_sc != 0:
+                    logs.append(f"[WARNING] Storage class creation returned rc={rc_sc}; drive was added to chunkserver cleanly.")
+
+    summary_suffix = (
+        f" (Pooled into '{target_cs_id}' port {port}"
+        if (target_mode == "moosefs" and cs_mode == "pool-existing")
+        else (f" (New pool '{target_cs_id}' port {port}" if (target_mode == "moosefs" and cs_mode == "pool-new")
+              else (f" (Dedicated MooseFS port {port}" if target_mode == "moosefs" else " (Standalone"))
+    )
+    if target_mode == "moosefs":
+        if labels:
+            summary_suffix += f", LABELS={labels}"
+        if sclass_name:
+            summary_suffix += f", sclass={sclass_name}"
+        summary_suffix += ")"
+    else:
+        summary_suffix += ")"
 
     emit(
         True,
-        f"Successfully added {drive_id} at {mount_path}" + (f" (MooseFS port {port})" if target_mode == "moosefs" else " (Standalone)"),
+        f"Successfully added {drive_id} at {mount_path}{summary_suffix}",
         drive_id=drive_id,
+        cs_id=target_cs_id if target_mode == "moosefs" else "",
+        cs_mode=cs_mode if target_mode == "moosefs" else "standalone",
+        labels=labels,
+        sclass_name=sclass_name,
         mount_path=mount_path,
         port=port,
         logs=logs,
     )
 
 
+def _find_cs_for_drive(mfs_etc: str, drive_id: str, cs_id: str = "", mount_path: str = "") -> tuple[Path, Path, str, str, int | None]:
+    """Resolve (cs_cfg, hdd_cfg, resolved_cs_id, resolved_mount_path, port) for dedicated OR pooled drives."""
+    etc = Path(mfs_etc or "/etc/mfs")
+    target_mp = mount_path.rstrip("/") if mount_path else ""
+
+    if cs_id:
+        cs_cfg, hdd_cfg, port, _ = resolve_cs_files(mfs_etc, cs_id)
+        if cs_cfg.is_file():
+            return cs_cfg, hdd_cfg, cs_id, target_mp, port
+
+    # Direct match by drive_id
+    cs_cfg, hdd_cfg, port, _ = resolve_cs_files(mfs_etc, drive_id)
+    if cs_cfg.is_file() and hdd_cfg.is_file():
+        return cs_cfg, hdd_cfg, drive_id, target_mp, port
+
+    # Search all chunkserver mfshdd files for matching mount_path or drive_id suffix
+    candidates = [("default", etc / "mfschunkserver.cfg")] + [
+        (p.name[len("mfschunkserver-"):-len(".cfg")], p) for p in sorted(etc.glob("mfschunkserver-*.cfg"))
+    ]
+    for cid, cpath in candidates:
+        if not cpath.is_file():
+            continue
+        _, hpath, cport, _ = resolve_cs_files(mfs_etc, cid)
+        if not hpath.is_file():
+            continue
+        for ln in hpath.read_text(errors="ignore").splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#"):
+                continue
+            m = re.search(r"(/[^\s]+)", s.lstrip("*<>").strip())
+            if not m:
+                continue
+            mp = m.group(1).rstrip("/")
+            if (target_mp and mp == target_mp) or os.path.basename(mp) == drive_id:
+                return cpath, hpath, cid, mp, cport
+
+    emit(False, f"Could not locate MooseFS chunkserver config for drive '{drive_id}' in {etc}")
+    raise SystemExit(1)
+
+
 def cmd_evacuate_drive(args: argparse.Namespace) -> None:
     drive_id = validate_safe_id(args.drive_id)
-    etc = Path(args.mfs_etc_dir or "/etc/mfs")
-    hdd_cfg = etc / f"mfshdd-{drive_id}.cfg"
-    cs_cfg = etc / f"mfschunkserver-{drive_id}.cfg"
+    cs_cfg, hdd_cfg, resolved_cs_id, target_mp, _ = _find_cs_for_drive(
+        args.mfs_etc_dir, drive_id, getattr(args, "cs_id", ""), getattr(args, "mount_path", "")
+    )
     if not hdd_cfg.is_file() or not cs_cfg.is_file():
-        emit(False, f"Missing MooseFS configs for {drive_id} in {etc}")
+        emit(False, f"Missing MooseFS configs for {drive_id} ({cs_cfg}, {hdd_cfg})")
 
-    text = hdd_cfg.read_text(errors="ignore")
-    already_marked = bool(re.search(r"^\s*\*/", text, re.M))
+    lines = hdd_cfg.read_text(errors="ignore").splitlines(keepends=True)
+    active_entries = [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+    is_pooled = len(active_entries) > 1
+
+    matched_line = False
+    already_marked = False
+    new_lines: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if s and not s.startswith("#"):
+            m = re.search(r"(/[^\s]+)", s.lstrip("*<>").strip())
+            mp = m.group(1).rstrip("/") if m else ""
+            matches_this = (not is_pooled) or (target_mp and mp == target_mp) or (os.path.basename(mp) == drive_id)
+            if matches_this:
+                matched_line = True
+                if s.startswith("*"):
+                    already_marked = True
+                    new_lines.append(ln)
+                else:
+                    new_lines.append(re.sub(r"^(\s*)(/[^\s]+)", r"\1*\2", ln))
+                continue
+        new_lines.append(ln)
+
+    if not matched_line:
+        emit(False, f"Could not find mount entry for {drive_id} ({target_mp or 'any'}) inside {hdd_cfg}")
+
+    scope_note = f"ONLY mount '{target_mp or drive_id}' (preserving {len(active_entries)-1} sibling drive(s) in pool '{resolved_cs_id}')" if is_pooled else f"in {hdd_cfg}"
     plan = [
-        f"Mark '*' in {hdd_cfg}" if not already_marked else f"{hdd_cfg} already marked with '*'",
+        f"Mark '*' on {scope_note}" if not already_marked else f"Already marked '*' {scope_note}",
         f"Reload running chunkserver {cs_cfg} (or start if stopped)",
     ]
     if args.dry_run:
-        emit(True, f"Dry-run evacuation plan for {drive_id}", dry_run=True, plan=plan)
+        emit(True, f"Dry-run evacuation plan for {drive_id} (cs={resolved_cs_id}, pooled={is_pooled})", dry_run=True, plan=plan)
 
     if os.geteuid() != 0:
         emit(False, "Root privileges required to start evacuation.")
 
     logs: list[str] = []
     if not already_marked:
-        new_text = re.sub(r"^(\s*)(/[^\s]+)", r"\1*\2", text, flags=re.M)
-        hdd_cfg.write_text(new_text)
-        logs.append(f"Marked {hdd_cfg} with '*': {new_text.strip()}")
+        hdd_cfg.write_text("".join(new_lines))
+        logs.append(f"Marked '*' for {drive_id} in {hdd_cfg}")
     else:
-        logs.append(f"{hdd_cfg} already marked with '*'")
+        logs.append(f"{drive_id} was already marked '*' in {hdd_cfg}")
 
     rc_pg, _ = run(["pgrep", "-f", str(cs_cfg)], timeout=5)
     action = "reload" if rc_pg == 0 else "start"
     rc, out = run(["mfschunkserver", "-c", str(cs_cfg), action], timeout=30)
     logs.append(f"$ mfschunkserver -c {cs_cfg} {action} -> rc={rc}\n{out.strip()}")
-    emit(rc == 0, f"Evacuation started for {drive_id} (chunkserver {action})", drive_id=drive_id, logs=logs)
+    emit(rc == 0, f"Evacuation started for {drive_id} (chunkserver {resolved_cs_id} {action})", drive_id=drive_id, cs_id=resolved_cs_id, logs=logs)
 
 
 def cmd_retire_drive(args: argparse.Namespace) -> None:
     drive_id = validate_safe_id(args.drive_id)
     etc = Path(args.mfs_etc_dir or "/etc/mfs")
     retired_dir = etc / "retired"
-    cs_cfg = etc / f"mfschunkserver-{drive_id}.cfg"
-    hdd_cfg = etc / f"mfshdd-{drive_id}.cfg"
-    mnt = f"{(args.mfs_mount_base or '/mnt/mfsdrvs').rstrip('/')}/{drive_id}"
+    cs_cfg, hdd_cfg, resolved_cs_id, found_mp, port = _find_cs_for_drive(
+        args.mfs_etc_dir, drive_id, getattr(args, "cs_id", ""), getattr(args, "mount_path", "")
+    )
+    mnt = (found_mp or getattr(args, "mount_path", "") or f"{(args.mfs_mount_base or '/mnt/mfsdrvs').rstrip('/')}/{drive_id}").rstrip("/")
+
+    # Count how many active drives are configured in this chunkserver's mfshdd*.cfg
+    hdd_lines = hdd_cfg.read_text(errors="ignore").splitlines(keepends=True) if hdd_cfg.is_file() else []
+    active_mps: list[str] = []
+    for ln in hdd_lines:
+        s = ln.strip()
+        if s and not s.startswith("#"):
+            m = re.search(r"(/[^\s]+)", s.lstrip("*<>").strip())
+            if m:
+                active_mps.append(m.group(1).rstrip("/"))
+    remaining_other_drives = [p for p in active_mps if p != mnt]
+    is_pooled_keep_cs = len(remaining_other_drives) > 0
 
     # Verify MooseFS READY status unless --force
-    port = None
-    if cs_cfg.is_file():
-        for line in cs_cfg.read_text(errors="ignore").splitlines():
-            if "CSSERV_LISTEN_PORT" in line and "=" in line:
-                v = line.split("=", 1)[1].strip()
-                if v.isdigit():
-                    port = int(v)
-
     ready_ok = False
     status_str = "unknown"
-    if port is not None:
+    if is_pooled_keep_cs:
+        # Check exact disk readiness in -SHD so sibling drives don't confuse -SCS
+        rc_d, shd = run(["mfscli", "-H", args.master_host, "-n", "-SHD", "-p"], timeout=10)
+        if rc_d == 0:
+            for line in shd.splitlines():
+                cols = line.split("\t")
+                if len(cols) >= 5 and cols[0] == "disks:" and cols[1].rstrip("/").endswith(f":{mnt}"):
+                    ch_cnt = cols[2].strip()
+                    st = cols[4].strip()
+                    status_str = f"disk_chunks={ch_cnt}, status={st}"
+                    st_l = st.lower()
+                    if ("ready" in st_l and "not ready" not in st_l) or ch_cnt == "0":
+                        ready_ok = True
+                    break
+    elif port is not None:
         rc_s, scs = run(["mfscli", "-H", args.master_host, "-n", "-SCS", "-p"], timeout=10)
         if rc_s == 0:
             for line in scs.splitlines():
                 cols = line.split("\t")
-                if len(cols) >= 13 and cols[0] == "chunkservers:" and cols[2] == str(port):
+                if len(cols) >= 14 and cols[0] == "chunkservers:" and cols[2] == str(port):
                     status_str = f"reg={cols[9]}, rem_status={cols[12]}, rem_chunks={cols[13]}"
                     if cols[9] == "0" and cols[12] == "READY":
                         ready_ok = True
                     break
 
-    plan = [
-        f"Check MooseFS status for port {port}: {status_str}",
-        f"Stop chunkserver {cs_cfg}",
-        f"Unmount {mnt}",
-        f"Backup & comment out {mnt} in /etc/fstab",
-        f"Archive {cs_cfg.name} & {hdd_cfg.name} -> {retired_dir}/",
-    ]
+    if is_pooled_keep_cs:
+        plan = [
+            f"Check MooseFS disk readiness for {mnt} (pooled CS '{resolved_cs_id}' port {port}): {status_str}",
+            f"Backup {hdd_cfg} and comment out ONLY {mnt} (keeping {len(remaining_other_drives)} sibling drive(s) active!)",
+            f"Reload chunkserver {cs_cfg} (zero downtime for sibling drives)",
+            f"Unmount {mnt} and backup/comment out in /etc/fstab",
+        ]
+    else:
+        plan = [
+            f"Check MooseFS status for port {port}: {status_str}",
+            f"Stop chunkserver {cs_cfg}",
+            f"Unmount {mnt}",
+            f"Backup & comment out {mnt} in /etc/fstab",
+            f"Archive {cs_cfg.name} & {hdd_cfg.name} -> {retired_dir}/",
+        ]
+
     if args.dry_run:
-        emit(True, f"Dry-run retire plan for {drive_id} (ready={ready_ok})", dry_run=True, ready=ready_ok, status=status_str, plan=plan)
+        emit(True, f"Dry-run retire plan for {drive_id} (ready={ready_ok}, pooled_keep_cs={is_pooled_keep_cs})", dry_run=True, ready=ready_ok, status=status_str, plan=plan)
 
     if not ready_ok and not args.force:
         emit(False, f"REFUSED: {drive_id} (port {port}) is NOT READY yet ({status_str}). Wait for evacuation to finish or pass --force.")
@@ -631,10 +946,28 @@ def cmd_retire_drive(args: argparse.Namespace) -> None:
         emit(False, "Root privileges required to retire drive.")
 
     logs: list[str] = []
-    if cs_cfg.is_file():
-        rc, out = run(["mfschunkserver", "-c", str(cs_cfg), "stop"], timeout=25)
-        logs.append(f"Stopped chunkserver ({rc}): {out.strip()}")
+    if is_pooled_keep_cs:
+        ts = time.strftime("%Y-%m-%d_%H%M%S")
+        bak_hdd = Path(f"{hdd_cfg}.bak.{ts}")
+        shutil.copy2(hdd_cfg, bak_hdd)
+        new_hdd: list[str] = []
+        for ln in hdd_lines:
+            s = ln.strip()
+            m = re.search(r"(/[^\s]+)", s.lstrip("*<>").strip()) if (s and not s.startswith("#")) else None
+            if m and m.group(1).rstrip("/") == mnt:
+                new_hdd.append(f"# {ln.rstrip()}  # retired by DriveDeck ({ts})\n")
+            else:
+                new_hdd.append(ln)
+        hdd_cfg.write_text("".join(new_hdd))
+        logs.append(f"Backed up {hdd_cfg.name} -> {bak_hdd.name} and removed {mnt}")
+        rc, out = run(["mfschunkserver", "-c", str(cs_cfg), "reload"], timeout=25)
+        logs.append(f"Reloaded pooled chunkserver {cs_cfg} ({rc}): {out.strip()}")
         time.sleep(1)
+    else:
+        if cs_cfg.is_file():
+            rc, out = run(["mfschunkserver", "-c", str(cs_cfg), "stop"], timeout=25)
+            logs.append(f"Stopped chunkserver ({rc}): {out.strip()}")
+            time.sleep(1)
 
     for _ in range(4):
         rc_m, m_out = run(["findmnt", "-rn", "-o", "TARGET", "--mountpoint", mnt], timeout=5)
@@ -646,21 +979,24 @@ def cmd_retire_drive(args: argparse.Namespace) -> None:
         logs.append(f"Unmounted {mnt} (rc={rc_u}) {u_out.strip()}")
 
     comment_fstab_mount(mnt, f"evacuation complete ({status_str})", logs)
-    retired_dir.mkdir(parents=True, exist_ok=True)
-    for f in (cs_cfg, hdd_cfg):
-        if f.is_file():
-            dst = retired_dir / f.name
-            shutil.move(str(f), str(dst))
-            logs.append(f"Moved {f} -> {dst}")
+    if not is_pooled_keep_cs:
+        retired_dir.mkdir(parents=True, exist_ok=True)
+        for f in (cs_cfg, hdd_cfg):
+            if f.is_file():
+                dst = retired_dir / f.name
+                shutil.move(str(f), str(dst))
+                logs.append(f"Moved {f} -> {dst}")
 
     emit(True, f"{drive_id} cleanly retired and safe to physically remove!", drive_id=drive_id, logs=logs)
 
 
 def cmd_chunkserver_ctl(args: argparse.Namespace) -> None:
-    drive_id = validate_safe_id(args.drive_id)
+    cs_id = args.drive_id
+    if cs_id != "default":
+        validate_safe_id(cs_id)
     if args.action not in ("start", "stop", "reload"):
         emit(False, f"Invalid action: {args.action}")
-    cs_cfg = Path(args.mfs_etc_dir or "/etc/mfs") / f"mfschunkserver-{drive_id}.cfg"
+    cs_cfg, _, _, _ = resolve_cs_files(args.mfs_etc_dir, cs_id)
     if not cs_cfg.is_file():
         emit(False, f"Config not found: {cs_cfg}")
     if args.dry_run:
@@ -668,7 +1004,59 @@ def cmd_chunkserver_ctl(args: argparse.Namespace) -> None:
     if os.geteuid() != 0:
         emit(False, "Root privileges required.")
     rc, out = run(["mfschunkserver", "-c", str(cs_cfg), args.action], timeout=30)
-    emit(rc == 0, f"chunkserver {drive_id} {args.action} (rc={rc})", output=out)
+    emit(rc == 0, f"chunkserver {cs_id} {args.action} (rc={rc})", output=out)
+
+
+def cmd_chunkserver_labels(args: argparse.Namespace) -> None:
+    cs_id = args.cs_id
+    if cs_id != "default":
+        validate_safe_id(cs_id)
+    labels = normalize_mfs_labels(args.labels or "")
+    cs_cfg, _, port, prev_labels = resolve_cs_files(args.mfs_etc_dir, cs_id)
+    if not cs_cfg.is_file():
+        emit(False, f"Chunkserver config not found: {cs_cfg}")
+    plan = [
+        f"Backup {cs_cfg} and set LABELS = {labels or '(none)'} (was: {prev_labels or 'none'})",
+        f"Reload chunkserver {cs_cfg} (port {port}) so mfsmaster immediately sees the new labels",
+    ]
+    if args.dry_run:
+        emit(True, f"Dry-run label update for {cs_id}: LABELS = {labels or '(none)'}", dry_run=True, plan=plan)
+    if os.geteuid() != 0:
+        emit(False, "Root privileges required.")
+    logs: list[str] = []
+    update_cs_labels_in_cfg(cs_cfg, labels, logs)
+    rc_pg, _ = run(["pgrep", "-f", str(cs_cfg)], timeout=5)
+    act = "reload" if rc_pg == 0 else "start"
+    rc, out = run(["mfschunkserver", "-c", str(cs_cfg), act], timeout=30)
+    logs.append(f"$ mfschunkserver -c {cs_cfg} {act} -> rc={rc}\n{out.strip()}")
+    emit(rc == 0, f"Updated LABELS={labels or '(none)'} on {cs_id} and ran {act}", cs_id=cs_id, labels=labels, logs=logs)
+
+
+def cmd_sclass_manage(args: argparse.Namespace) -> None:
+    client_mount = (args.mfs_client_mount or "/mnt/mfs").rstrip("/") or "/mnt/mfs"
+    sclass_name = validate_sclass_name(args.name.strip())
+    if args.action == "create":
+        keep_expr = validate_sclass_expr(args.keep_expr)
+        cmd = build_sclass_create_cmd(client_mount, sclass_name, keep_expr, args.labels_mode, args.desc or "")
+        if args.create_expr:
+            ce = validate_sclass_expr(args.create_expr)
+            cmd = cmd[:-1] + ["-C", ce, sclass_name]
+        if args.arch_expr:
+            ae = validate_sclass_expr(args.arch_expr)
+            cmd = cmd[:-1] + ["-A", ae, sclass_name]
+        plan = [f"Create MooseFS storage class '{sclass_name}': {' '.join(shlex.quote(x) for x in cmd)}"]
+    elif args.action == "delete":
+        cmd = ["mfsscadmin", "delete", "-M", client_mount, sclass_name]
+        plan = [f"Delete MooseFS storage class '{sclass_name}': {' '.join(shlex.quote(x) for x in cmd)}"]
+    else:
+        emit(False, f"Unsupported sclass action: {args.action}")
+
+    if args.dry_run:
+        emit(True, f"Dry-run storage class {args.action} for '{sclass_name}'", dry_run=True, plan=plan)
+    if os.geteuid() != 0:
+        emit(False, "Root privileges required to modify MooseFS storage classes.")
+    rc, out = run(cmd, timeout=20)
+    emit(rc == 0, f"Storage class '{sclass_name}' {args.action} (rc={rc})", output=out)
 
 
 def cmd_unmount_drive(args: argparse.Namespace) -> None:
@@ -1191,6 +1579,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--device", required=True)
     p_add.add_argument("--target", choices=["moosefs", "standalone"], required=True)
     p_add.add_argument("--action", choices=["format", "adopt"], default="format")
+    p_add.add_argument("--cs-mode", choices=["dedicated", "pool-existing", "pool-new"], default="dedicated")
+    p_add.add_argument("--pool-cs-id", default="")
+    p_add.add_argument("--pool-name", default="")
+    p_add.add_argument("--labels", default="")
+    p_add.add_argument("--sclass-create", action="store_true")
+    p_add.add_argument("--sclass-name", default="")
+    p_add.add_argument("--sclass-keep", default="")
+    p_add.add_argument("--sclass-mode", choices=["strict", "default", "loose"], default="strict")
+    p_add.add_argument("--sclass-desc", default="")
+    p_add.add_argument("--mfs-client-mount", default="/mnt/mfs")
     p_add.add_argument("--fstype", default="xfs")
     p_add.add_argument("--label", default="")
     p_add.add_argument("--drive-id", default="")
@@ -1212,12 +1610,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ev = sub.add_parser("evacuate-drive")
     p_ev.add_argument("--drive-id", required=True)
+    p_ev.add_argument("--cs-id", default="")
+    p_ev.add_argument("--mount-path", default="")
     p_ev.add_argument("--mfs-etc-dir", default="/etc/mfs")
     p_ev.add_argument("--dry-run", action="store_true")
     p_ev.set_defaults(func=cmd_evacuate_drive)
 
     p_ret = sub.add_parser("retire-drive")
     p_ret.add_argument("--drive-id", required=True)
+    p_ret.add_argument("--cs-id", default="")
+    p_ret.add_argument("--mount-path", default="")
     p_ret.add_argument("--master-host", default="127.0.0.1")
     p_ret.add_argument("--mfs-etc-dir", default="/etc/mfs")
     p_ret.add_argument("--mfs-mount-base", default="/mnt/mfsdrvs")
@@ -1231,6 +1633,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_cs.add_argument("--mfs-etc-dir", default="/etc/mfs")
     p_cs.add_argument("--dry-run", action="store_true")
     p_cs.set_defaults(func=cmd_chunkserver_ctl)
+
+    p_csl = sub.add_parser("chunkserver-labels")
+    p_csl.add_argument("--cs-id", required=True)
+    p_csl.add_argument("--labels", default="")
+    p_csl.add_argument("--mfs-etc-dir", default="/etc/mfs")
+    p_csl.add_argument("--dry-run", action="store_true")
+    p_csl.set_defaults(func=cmd_chunkserver_labels)
+
+    p_sc = sub.add_parser("sclass-manage")
+    p_sc.add_argument("--action", choices=["create", "delete"], required=True)
+    p_sc.add_argument("--name", required=True)
+    p_sc.add_argument("--keep-expr", default="")
+    p_sc.add_argument("--create-expr", default="")
+    p_sc.add_argument("--arch-expr", default="")
+    p_sc.add_argument("--labels-mode", choices=["strict", "default", "loose"], default="strict")
+    p_sc.add_argument("--desc", default="")
+    p_sc.add_argument("--mfs-client-mount", default="/mnt/mfs")
+    p_sc.add_argument("--dry-run", action="store_true")
+    p_sc.set_defaults(func=cmd_sclass_manage)
 
     p_um = sub.add_parser("unmount-drive")
     p_um.add_argument("--mount-path", required=True)

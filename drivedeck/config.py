@@ -20,6 +20,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "mfs_etc_dir": "/etc/mfs",
     "mfs_mount_base": "/mnt/mfsdrvs",
     "mfs_data_base": "/var/lib/mfs",
+    "mfs_client_mount": "/mnt/mfs",
     "mfs_user": "mfs",
     "mfs_group": "mfs",
     "mfs_health_state": "/var/lib/mfs-health-monitor/state.json",
@@ -67,10 +68,23 @@ def detect_master_host() -> str:
     return "127.0.0.1"
 
 
+def detect_mfs_client_mount() -> str:
+    """Detect active MooseFS FUSE client mountpoint (e.g. /mnt/mfs) via /proc/mounts."""
+    try:
+        for line in Path("/proc/mounts").read_text(errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and (parts[2] == "fuse.mfs" or parts[0].startswith("mfs#")):
+                return parts[1]
+    except Exception:
+        pass
+    return "/mnt/mfs"
+
+
 def load_config() -> dict[str, Any]:
     cfg = dict(DEFAULT_CONFIG)
     if not CONFIG_PATH.exists():
         cfg["master_host"] = detect_master_host()
+        cfg["mfs_client_mount"] = detect_mfs_client_mount()
         return cfg
     try:
         user_cfg = json.loads(CONFIG_PATH.read_text())

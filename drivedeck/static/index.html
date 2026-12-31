@@ -117,7 +117,7 @@
         <div class="card-header wrap">
           <div>
             <h2>Detected Non-Cluster / Available Drives</h2>
-            <span class="muted">Automatically discovers blank/unformatted drives and formatted non-cluster partitions ready to add to MooseFS or mount standalone.</span>
+            <span class="muted">Automatically discovers blank/unformatted drives and formatted non-cluster partitions — add as a dedicated chunkserver, pool into an existing/new chunkserver, assign SSD/NVMe storage classes, or mount standalone.</span>
           </div>
           <label class="toggle-inline">
             <input type="checkbox" id="chk-show-usb" />
@@ -125,6 +125,48 @@
           </label>
         </div>
         <div id="available-drives-body"></div>
+      </div>
+
+      <!-- MooseFS Storage Classes & Chunkserver Pools (hidden in standalone mode) -->
+      <div id="mfs-sclass-card" class="card hidden">
+        <div class="card-header wrap">
+          <div>
+            <h2>MooseFS Storage Classes &amp; Chunkserver Pools</h2>
+            <span class="muted">Manage SSD / NVMe storage classes (<code>mfsscadmin</code>), inspect pooled multi-drive chunkservers, and assign chunkserver <code>LABELS</code>.</span>
+          </div>
+          <button id="btn-open-sclass-modal" class="btn btn-sm btn-accent">+ Create Storage Class</button>
+        </div>
+        <div class="two-col">
+          <div>
+            <h3 style="margin:0 0 6px;font-size:12.5px;color:#93c5fd;">Active Storage Classes</h3>
+            <div id="mfs-sclass-table-wrap"></div>
+          </div>
+          <div>
+            <h3 style="margin:0 0 6px;font-size:12.5px;color:#93c5fd;">Chunkserver Pools &amp; Label Assignment</h3>
+            <div id="mfs-pools-summary" style="margin-bottom:10px;"></div>
+            <form id="cs-labels-form" class="form-grid" style="background:var(--bg-elev);border:1px solid var(--border);border-radius:8px;padding:10px;">
+              <label class="full-span">
+                <span>Select Chunkserver (assign or clear <code>LABELS</code> &amp; reload)</span>
+                <select name="cs_id" id="cs-labels-select" class="input"></select>
+              </label>
+              <label>
+                <span>Chunkserver Labels (A-Z, comma-separated)</span>
+                <input type="text" name="labels" id="cs-labels-input" class="input mono" placeholder="e.g. S (SSD), N (NVMe), or blank" />
+              </label>
+              <div style="display:flex;align-items:flex-end;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="chip" data-cslbl="S">S (SSD)</button>
+                <button type="button" class="chip" data-cslbl="N">N (NVMe)</button>
+                <button type="button" class="chip" data-cslbl="H">H (HDD)</button>
+                <button type="button" class="chip" data-cslbl="">Clear</button>
+              </div>
+              <div class="full-span row-gap">
+                <button type="button" id="btn-cslbl-dry" class="btn btn-sm">Preview</button>
+                <button type="submit" class="btn btn-sm btn-accent">Apply Labels &amp; Reload</button>
+              </div>
+              <pre id="cs-labels-out" class="log-box full-span hidden"></pre>
+            </form>
+          </div>
+        </div>
       </div>
 
       <!-- Active Managed Drives -->
@@ -514,6 +556,10 @@
               <input type="text" name="master_host" class="input" placeholder="mfsmaster or 127.0.0.1" />
             </label>
             <label>
+              <span>MooseFS Client Mount (for <code>mfsscadmin</code>)</span>
+              <input type="text" name="mfs_client_mount" class="input mono" placeholder="/mnt/mfs" />
+            </label>
+            <label>
               <span>Poll Interval (seconds)</span>
               <input type="number" name="poll_interval_sec" class="input" min="2" max="60" />
             </label>
@@ -586,7 +632,7 @@
 
   <!-- Add Drive Wizard Modal -->
   <div id="add-modal" class="modal hidden">
-    <div class="modal-card">
+    <div class="modal-card lg">
       <div class="modal-header">
         <div>
           <h2 id="add-modal-title">Add Drive</h2>
@@ -610,6 +656,26 @@
             <option value="adopt">Adopt Existing Partition / Mount (Preserves Data)</option>
           </select>
         </label>
+
+        <!-- MooseFS Chunkserver Topology Selector -->
+        <label class="full-span mfs-only-field">
+          <span>MooseFS Chunkserver Mode</span>
+          <select name="cs_mode" id="add-cs-mode" class="input">
+            <option value="dedicated">Dedicated Chunkserver (Own Port — Per-Drive Isolation)</option>
+            <option value="pool-existing">Pool Into Existing Chunkserver (Append to Existing mfshdd.cfg + Reload)</option>
+            <option value="pool-new">Create New Shared Pool Chunkserver (Named Pool, e.g. ssd-pool / nvme-pool)</option>
+          </select>
+        </label>
+        <label class="full-span mfs-only-field hidden" id="wrap-pool-existing">
+          <span>Target Existing Chunkserver to Pool Into</span>
+          <select name="pool_cs_id" id="add-pool-cs-select" class="input mono"></select>
+          <span id="add-pool-hint" class="muted"></span>
+        </label>
+        <label class="full-span mfs-only-field hidden" id="wrap-pool-new">
+          <span>New Shared Pool Chunkserver Name</span>
+          <input type="text" name="pool_name" id="add-pool-name" class="input mono" placeholder="e.g. ssd-pool, nvme-pool, or hdd-pool-1" />
+        </label>
+
         <label id="wrap-fstype">
           <span>Filesystem</span>
           <select name="fstype" class="input">
@@ -624,31 +690,79 @@
         </label>
         <label class="full-span">
           <span>Drive ID / Mount Folder Name</span>
-          <input type="text" name="drive_id" id="add-drive-id" class="input" />
+          <input type="text" name="drive_id" id="add-drive-id" class="input mono" />
         </label>
         <label class="full-span">
           <span>Mount Path</span>
-          <input type="text" name="mount_path" id="add-mount-path" class="input" />
+          <input type="text" name="mount_path" id="add-mount-path" class="input mono" />
         </label>
-        <label class="mfs-only-field">
+        <label class="mfs-only-field mfs-new-cs-field">
           <span>MooseFS Chunkserver Port (auto-allocated)</span>
           <input type="number" name="port" id="add-port" class="input" />
         </label>
-        <label class="mfs-only-field">
+        <label class="mfs-only-field mfs-new-cs-field">
           <span>Leave Free Space</span>
           <input type="text" name="leave_space" class="input" value="50GiB" />
         </label>
+
+        <!-- SSD / NVMe Storage Class & Chunkserver Labels Section -->
+        <div class="full-span mfs-only-field sclass-panel">
+          <div class="row-gap" style="justify-content:space-between;margin-bottom:8px;">
+            <div>
+              <strong>MooseFS Labels &amp; SSD / NVMe Storage Class</strong>
+              <span id="add-media-badge" class="pill pill-muted" style="margin-left:6px;">HDD</span>
+            </div>
+            <div class="row-gap" style="gap:4px;">
+              <button type="button" class="chip" data-addlbl="">No Label</button>
+              <button type="button" class="chip" data-addlbl="S">S (SSD)</button>
+              <button type="button" class="chip" data-addlbl="N">N (NVMe)</button>
+              <button type="button" class="chip" data-addlbl="S,N">S,N</button>
+              <button type="button" class="chip" data-addlbl="H">H (HDD)</button>
+            </div>
+          </div>
+          <div class="form-grid">
+            <label>
+              <span>Chunkserver Labels (<code>LABELS =</code>)</span>
+              <input type="text" name="labels" id="add-labels" class="input mono" placeholder="e.g. S, N, or blank for default pool" />
+            </label>
+            <label class="toggle-inline" style="align-self:end;padding-bottom:6px;">
+              <input type="checkbox" name="sclass_create" id="add-sclass-create" />
+              <span>Create / Ensure Dedicated MooseFS Storage Class</span>
+            </label>
+            <label class="sclass-sub-field hidden">
+              <span>Storage Class Name</span>
+              <input type="text" name="sclass_name" id="add-sclass-name" class="input mono" placeholder="ssd or nvme" />
+            </label>
+            <label class="sclass-sub-field hidden">
+              <span>Keep Label Expression (<code>-K</code>)</span>
+              <input type="text" name="sclass_keep" id="add-sclass-keep" class="input mono" placeholder="S (1 copy) or 2S (2 copies)" />
+            </label>
+            <label class="sclass-sub-field hidden">
+              <span>Labels Enforcement Mode (<code>-m</code>)</span>
+              <select name="sclass_mode" id="add-sclass-mode" class="input">
+                <option value="strict" selected>Strict — Never spill onto HDDs (recommended for SSD/NVMe)</option>
+                <option value="default">Default — Prefer labeled servers, spill if full</option>
+                <option value="loose">Loose — Disregard labels if busy/full</option>
+              </select>
+            </label>
+            <label class="sclass-sub-field hidden">
+              <span>MooseFS Client Mount (<code>mfsscadmin -M</code>)</span>
+              <input type="text" name="mfs_client_mount" id="add-mfs-client-mount" class="input mono" value="/mnt/mfs" />
+            </label>
+          </div>
+        </div>
+
         <label class="toggle-inline">
           <input type="checkbox" name="add_fstab" checked />
           <span>Add watchdog-safe entry to /etc/fstab (auto-backups fstab)</span>
         </label>
-        <label class="toggle-inline mfs-only-field">
+        <label class="toggle-inline mfs-only-field mfs-new-cs-field">
           <input type="checkbox" name="fsync" checked />
           <span>Enable HDD_FSYNC_BEFORE_CLOSE=1</span>
         </label>
         <label class="full-span" id="wrap-confirm-format">
           <span class="text-danger">Safety Confirmation (required to execute Format — type device name e.g. <b>sdbx</b>):</span>
-          <input type="text" id="add-confirm-input" class="input" placeholder="Type device name (e.g. sdbx) before clicking Execute" />
+          <input type="text" id="add-confirm-input" class="input mono" placeholder="Type device name (e.g. sdbx) before clicking Execute" />
         </label>
         <div class="full-span">
           <div class="row-gap">
@@ -658,6 +772,57 @@
         </div>
       </form>
       <pre id="add-output" class="log-box hidden"></pre>
+    </div>
+  </div>
+
+  <!-- Create Storage Class Modal -->
+  <div id="sclass-modal" class="modal hidden">
+    <div class="modal-card sm">
+      <div class="modal-header">
+        <div>
+          <h2>Create MooseFS Storage Class</h2>
+          <div class="muted">Runs <code>mfsscadmin create</code> to define SSD, NVMe, or custom label tiers</div>
+        </div>
+        <button id="sclass-modal-close" class="btn btn-sm">Close</button>
+      </div>
+      <form id="sclass-form" class="form-grid">
+        <div class="full-span row-gap">
+          <span class="muted">Quick Presets:</span>
+          <button type="button" class="chip" data-scpreset="ssd-1">SSD (1 copy: S)</button>
+          <button type="button" class="chip" data-scpreset="ssd-2">SSD 2CP (2S)</button>
+          <button type="button" class="chip" data-scpreset="nvme-1">NVMe (1 copy: N)</button>
+          <button type="button" class="chip" data-scpreset="nvme-2">NVMe 2CP (2N)</button>
+        </div>
+        <label>
+          <span>Storage Class Name</span>
+          <input type="text" name="name" id="sc-name" class="input mono" placeholder="e.g. ssd or nvme" required />
+        </label>
+        <label>
+          <span>Keep Expression (<code>-K</code>)</span>
+          <input type="text" name="keep_expr" id="sc-keep" class="input mono" placeholder="e.g. S, 2S, N, 2N" required />
+        </label>
+        <label>
+          <span>Labels Mode (<code>-m</code>)</span>
+          <select name="labels_mode" id="sc-mode" class="input">
+            <option value="strict" selected>Strict (never spill to other labels)</option>
+            <option value="default">Default (prefer label, spill if full)</option>
+            <option value="loose">Loose</option>
+          </select>
+        </label>
+        <label>
+          <span>MooseFS Client Mount</span>
+          <input type="text" name="mfs_client_mount" id="sc-mount" class="input mono" value="/mnt/mfs" />
+        </label>
+        <label class="full-span">
+          <span>Description (optional)</span>
+          <input type="text" name="desc" id="sc-desc" class="input" placeholder="Fast SSD/NVMe storage tier" />
+        </label>
+        <div class="full-span row-gap">
+          <button type="button" id="btn-sc-dry" class="btn">Preview Command</button>
+          <button type="submit" class="btn btn-accent">Create Storage Class</button>
+        </div>
+      </form>
+      <pre id="sclass-output" class="log-box hidden" style="margin-top:10px;"></pre>
     </div>
   </div>
 

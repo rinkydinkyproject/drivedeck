@@ -1,5 +1,5 @@
 Name:           drivedeck
-Version:        1.1.0
+Version:        1.2.0
 Release:        1%{?dist}
 Summary:        Universal Linux Drive Health, SAS Firmware & MooseFS Control Center
 License:        MIT
@@ -65,6 +65,11 @@ install -Dm644 packaging/systemd/drivedeck.service \
 /usr/lib/systemd/user/drivedeck.service
 
 %changelog
+* Thu Dec 31 2026 rinkydinkyproject <https://github.com/rinkydinkyproject/drivedeck> - 1.2.0-1
+- Added MooseFS chunkserver pooling (dedicated, pool into existing, or create named pool)
+- Added automatic SSD/NVMe detection with MooseFS chunkserver LABELS & storage class (mfsscadmin) provisioning
+- Made evacuate & retire pool-safe (reloads sibling drives without downtime)
+
 * Thu Dec 31 2026 rinkydinkyproject <https://github.com/rinkydinkyproject/drivedeck> - 1.1.0-1
 - Added SAS Firmware & Diagnostics Tools tab with live streaming console view
 - Added multi-distro packaging (Arch, Debian/Ubuntu, Fedora/RHEL, portable tarball) and Polkit policy
