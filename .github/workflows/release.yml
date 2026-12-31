@@ -1,0 +1,123 @@
+name: Build Multi-Distro Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (defaults to drivedeck.__version__)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER="$(python3 -c 'import drivedeck; print(drivedeck.__version__)')"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+  build-deb:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Debian / Ubuntu .deb package
+        run: bash packaging/debian/build-deb.sh "${{ needs.version.outputs.version }}"
+      - name: Verify .deb contents
+        run: |
+          dpkg-deb --info dist/drivedeck_*.deb
+          dpkg-deb --contents dist/drivedeck_*.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-deb
+          path: dist/*.deb
+
+  build-tarball:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build portable Linux tarball (.tar.gz)
+        run: bash packaging/build-tarball.sh "${{ needs.version.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-tarball
+          path: dist/*.tar.gz
+
+  build-rpm:
+    needs: version
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:41
+    steps:
+      - name: Install rpm-build tools
+        run: dnf install -y rpm-build python3 tar gzip findutils git
+      - uses: actions/checkout@v4
+      - name: Build Fedora / RHEL / openSUSE .rpm package
+        run: bash packaging/rpm/build-rpm.sh "${{ needs.version.outputs.version }}"
+      - name: Verify .rpm contents
+        run: rpm -qlp dist/*.rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-rpm
+          path: dist/*.rpm
+
+  build-arch:
+    needs: version
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install build prerequisites & non-root builder user
+        run: |
+          pacman -Syu --noconfirm base-devel python git tar gzip zstd
+          useradd -m builder
+      - uses: actions/checkout@v4
+      - name: Build Arch Linux / CachyOS .pkg.tar.zst package
+        run: |
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          su - builder -c "cd '$GITHUB_WORKSPACE' && bash packaging/arch/build-arch.sh '${{ needs.version.outputs.version }}'"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-arch
+          path: dist/*.pkg.tar.*
+
+  release:
+    needs: [version, build-deb, build-rpm, build-arch, build-tarball]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all distro artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "DriveDeck v${{ needs.version.outputs.version }}"
+          generate_release_notes: true
+          files: release-assets/*

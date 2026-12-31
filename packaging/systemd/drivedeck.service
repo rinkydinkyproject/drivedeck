@@ -1,0 +1,13 @@
+[Unit]
+Description=DriveDeck Live Drive, SAS Firmware & MooseFS Dashboard Server
+Documentation=https://github.com/rinkydinkyproject/drivedeck
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/drivedeck --server-only
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

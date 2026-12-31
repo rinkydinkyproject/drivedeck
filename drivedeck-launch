@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# DriveDeck Desktop, Kiosk Dashboard & Server Launcher
+# Works seamlessly when installed system-wide (/usr/lib/drivedeck) or from source checkout.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+if [[ -d "${SCRIPT_DIR}/drivedeck" ]]; then
+  APP_ROOT="${SCRIPT_DIR}"
+elif [[ -d "/usr/lib/drivedeck/drivedeck" ]]; then
+  APP_ROOT="/usr/lib/drivedeck"
+else
+  APP_ROOT=""
+fi
+
+HOST="${DRIVEDECK_HOST:-127.0.0.1}"
+PORT="${DRIVEDECK_PORT:-8787}"
+MODE_ARGS=()
+KIOSK=0
+SERVER_ONLY=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --kiosk) KIOSK=1; shift ;;
+    --server-only) SERVER_ONLY=1; shift ;;
+    --host) HOST="${2:?missing host}"; shift 2 ;;
+    --port) PORT="${2:?missing port}"; shift 2 ;;
+    --mode) MODE_ARGS=(--mode "${2:?missing mode}"); shift 2 ;;
+    --version)
+      [[ -n "$APP_ROOT" ]] && export PYTHONPATH="${APP_ROOT}:${PYTHONPATH:-}"
+      exec python3 -c "import drivedeck; print('DriveDeck ' + drivedeck.__version__)"
+      ;;
+    -h|--help)
+      echo "Usage: drivedeck [--kiosk] [--server-only] [--host IP] [--port PORT] [--mode auto|moosefs|standalone] [--version]"
+      exit 0
+      ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+[[ -n "$APP_ROOT" ]] && export PYTHONPATH="${APP_ROOT}:${PYTHONPATH:-}"
+
+if [[ $SERVER_ONLY -eq 1 ]]; then
+  exec python3 -m drivedeck.server --host "$HOST" --port "$PORT" "${MODE_ARGS[@]}"
+fi
+
+URL="http://${HOST}:${PORT}"
+[[ $KIOSK -eq 1 ]] && URL="${URL}/?kiosk=1"
+
+# Start backend server if port is not already listening
+if ! curl -fsS --max-time 1 "http://127.0.0.1:${PORT}/api/config" >/dev/null 2>&1; then
+  LOG_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/drivedeck.log"
+  mkdir -p "$(dirname "$LOG_FILE")"
+  nohup python3 -m drivedeck.server --host "$HOST" --port "$PORT" "${MODE_ARGS[@]}" >> "$LOG_FILE" 2>&1 &
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 1 "http://127.0.0.1:${PORT}/api/config" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.25
+  done
+fi
+
+# Launch as a dedicated app window (Chromium/Brave/Vivaldi --app) or fallback to default browser
+for bin in chromium chromium-browser google-chrome-stable google-chrome brave brave-browser vivaldi-stable; do
+  if command -v "$bin" >/dev/null 2>&1; then
+    if [[ $KIOSK -eq 1 ]]; then
+      exec "$bin" --kiosk --app="$URL" >/dev/null 2>&1 &
+    else
+      exec "$bin" --app="$URL" --window-size=1480,940 >/dev/null 2>&1 &
+    fi
+    exit 0
+  fi
+done
+
+exec xdg-open "$URL" >/dev/null 2>&1 &

@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip aiohttp psutil
+
+      - name: Python syntax check
+        run: python -m compileall -q drivedeck tests
+
+      - name: JavaScript syntax check
+        run: node --check drivedeck/static/app.js
+
+      - name: Shell script syntax check
+        run: |
+          bash -n drivedeck-launch install.sh \
+            packaging/build-tarball.sh \
+            packaging/build-all.sh \
+            packaging/arch/build-arch.sh \
+            packaging/debian/build-deb.sh \
+            packaging/rpm/build-rpm.sh
+
+      - name: Run unit & API tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Test Debian (.deb) & Tarball build
+        run: |
+          bash packaging/build-tarball.sh
+          bash packaging/debian/build-deb.sh
+          dpkg-deb --info dist/drivedeck_*_all.deb
+          dpkg-deb --contents dist/drivedeck_*_all.deb

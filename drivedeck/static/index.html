@@ -1,0 +1,687 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DriveDeck — Live Drive &amp; MooseFS Control Center</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <!-- Top Bar -->
+  <header class="topbar" id="topbar">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">DD</div>
+      <div>
+        <div class="brand-title">DriveDeck <span id="host-badge" class="pill pill-muted">connecting...</span></div>
+        <div class="brand-sub" id="mode-sub">Universal Drive Health &amp; Storage Control Center</div>
+      </div>
+    </div>
+
+    <nav class="tabs" id="main-tabs">
+      <button class="tab active" data-tab="dashboard">Live Dashboard</button>
+      <button class="tab" data-tab="manage">Drive Management <span id="avail-badge" class="tab-badge hidden">0</span></button>
+      <button class="tab" data-tab="topology" id="tab-btn-topology">SAS Topology &amp; PHYs</button>
+      <button class="tab" data-tab="firmware" id="tab-btn-firmware">Firmware &amp; SAS Tools <span id="fw-running-badge" class="tab-badge tab-badge-warn hidden">RUN</span></button>
+      <button class="tab" data-tab="logs">Alerts, Logs &amp; Settings</button>
+    </nav>
+
+    <div class="topbar-actions">
+      <span id="ws-pill" class="pill pill-warn" title="Live WebSocket Stream">Connecting</span>
+      <button id="btn-smart-all" class="btn btn-sm" title="Poll live smartctl across all drives (uses pkexec if non-root)">Poll SMART</button>
+      <button id="btn-refresh" class="btn btn-sm" title="Force immediate refresh">Refresh</button>
+      <button id="btn-kiosk" class="btn btn-sm btn-accent" title="Wallboard / Monitor Dashboard Mode (Esc to exit)">Dashboard Mode</button>
+    </div>
+  </header>
+
+  <button id="btn-exit-kiosk" class="kiosk-exit hidden">Exit Dashboard Mode (Esc)</button>
+
+  <main class="container">
+    <!-- TAB 1: LIVE DASHBOARD -->
+    <section id="view-dashboard" class="view active">
+      <!-- Host & Cluster KPI Strip -->
+      <div class="kpi-grid" id="kpi-grid"></div>
+
+      <!-- MooseFS Cluster Bar (auto-hidden in standalone mode) -->
+      <div id="mfs-cluster-card" class="card hidden">
+        <div class="card-header">
+          <div>
+            <h2>MooseFS Cluster Status</h2>
+            <span id="mfs-meta-sub" class="muted"></span>
+          </div>
+          <div class="cluster-pills" id="mfs-chunk-pills"></div>
+        </div>
+        <div class="space-bar-wrap">
+          <div class="space-bar-labels">
+            <span id="mfs-space-used">—</span>
+            <span id="mfs-space-free">—</span>
+          </div>
+          <div class="progress-track lg"><div id="mfs-space-fill" class="progress-fill"></div></div>
+        </div>
+        <div id="mfs-evac-container" class="evac-list hidden"></div>
+        <div id="mfs-missing-banner" class="alert-banner alert-warn hidden"></div>
+      </div>
+
+      <!-- Mount Warnings Banner (ghost/stacked) -->
+      <div id="mounts-alert-banner" class="alert-banner alert-crit hidden"></div>
+
+      <!-- Live Drives Section -->
+      <div class="card">
+        <div class="card-header wrap">
+          <div class="row-gap">
+            <h2>Live Drive Telemetry</h2>
+            <div class="filter-group" id="dash-filters">
+              <button class="chip active" data-filter="all">All</button>
+              <button class="chip" data-filter="issues">Issues Only</button>
+              <button class="chip" data-filter="evacuating">Evacuating</button>
+              <button class="chip" data-filter="helium">Helium Drives</button>
+              <button class="chip" data-filter="moosefs" id="chip-moosefs">MooseFS</button>
+              <button class="chip" data-filter="nonmfs">System / Other</button>
+            </div>
+          </div>
+          <div class="row-gap">
+            <input type="search" id="dash-search" class="input input-sm" placeholder="Search serial, /dev/sdX, model, port, bay..." />
+            <div class="segmented">
+              <button class="seg active" data-view="grid" id="btn-view-grid">Cards</button>
+              <button class="seg" data-view="table" id="btn-view-table">Table</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="drives-grid" class="drives-grid"></div>
+        <div id="drives-table-wrap" class="table-wrap hidden">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Device</th>
+                <th>Model / Serial</th>
+                <th>Role / Port</th>
+                <th>Temp</th>
+                <th>Helium</th>
+                <th>SMART (R/P/U/CRC)</th>
+                <th>Live I/O</th>
+                <th>Usage</th>
+                <th>Location (SAS)</th>
+              </tr>
+            </thead>
+            <tbody id="drives-table-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: DRIVE MANAGEMENT -->
+    <section id="view-manage" class="view">
+      <!-- Non-Cluster / Available Drives -->
+      <div class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2>Detected Non-Cluster / Available Drives</h2>
+            <span class="muted">Automatically discovers blank/unformatted drives and formatted non-cluster partitions ready to add to MooseFS or mount standalone.</span>
+          </div>
+          <label class="toggle-inline">
+            <input type="checkbox" id="chk-show-usb" />
+            <span>Show USB / Removable Drives</span>
+          </label>
+        </div>
+        <div id="available-drives-body"></div>
+      </div>
+
+      <!-- Active Managed Drives -->
+      <div class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2>Manage Active Drives</h2>
+            <span class="muted">Evacuate &amp; retire MooseFS chunkservers, reload/start/stop services, unmount standalone disks, or inspect SMART health.</span>
+          </div>
+          <input type="search" id="mgmt-search" class="input input-sm" placeholder="Filter active drives..." />
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Health</th>
+                <th>Drive / Serial</th>
+                <th>Role &amp; Mount</th>
+                <th>Temp / Helium</th>
+                <th>MooseFS Status</th>
+                <th>Physical Bay</th>
+                <th class="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="mgmt-table-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SAS TOPOLOGY & LIVE PHY CATCHER -->
+    <section id="view-topology" class="view">
+      <div class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2>SAS HBA &amp; Expander Live PHY Error Catcher</h2>
+            <span class="muted">Samples all SAS PHYs for 5 seconds to pinpoint active cable, backplane, or drive link errors (+invalid_dword / +sync_loss).</span>
+          </div>
+          <button id="btn-sas-catch" class="btn btn-accent">Run 5-Second Live PHY Catch</button>
+        </div>
+        <div id="sas-catch-results" class="muted">Click "Run 5-Second Live PHY Catch" to sample active SAS error deltas.</div>
+      </div>
+
+      <div id="sas-expanders-container" class="expanders-grid"></div>
+    </section>
+
+    <!-- TAB 4: FIRMWARE & SAS TOOLS -->
+    <section id="view-firmware" class="view">
+      <div id="fw-evac-warning" class="alert-banner alert-crit hidden"></div>
+
+      <!-- Detected SAS HBAs & Expanders -->
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header wrap">
+            <div>
+              <h2>SAS / Storage HBA Controllers</h2>
+              <span class="muted">Live firmware, BIOS, MPI &amp; NVData revisions from kernel sysfs</span>
+            </div>
+            <button id="btn-fw-rescan" class="btn btn-sm">Rescan Hardware</button>
+          </div>
+          <div id="fw-hba-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header wrap">
+            <div>
+              <h2>SAS Expanders &amp; SES Enclosures</h2>
+              <span class="muted">Expander firmware revisions &amp; SCSI generic (/dev/sg*) handles</span>
+            </div>
+          </div>
+          <div id="fw-expander-list"></div>
+        </div>
+      </div>
+
+      <!-- Firmware Tools Availability -->
+      <div class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2>Installed Firmware &amp; SAS Utilities</h2>
+            <span class="muted">Auto-detected binaries across system PATH, /usr/local/sbin, and /opt/MegaRAID</span>
+          </div>
+          <button id="btn-fw-toggle-hints" class="btn btn-sm">Show Distro Install Hints</button>
+        </div>
+        <div id="fw-tools-chips" class="tools-grid"></div>
+        <div id="fw-tools-hints" class="hidden" style="margin-top:10px;"></div>
+      </div>
+
+      <!-- Operations + Live Streaming Console -->
+      <div class="fw-workbench">
+        <!-- Left: Operation Panels -->
+        <div class="card">
+          <div class="card-header wrap">
+            <h2>SAS &amp; Drive Firmware Operations</h2>
+            <div class="filter-group" id="fw-op-tabs">
+              <button class="chip active" data-fwop="inspect">Diagnostics</button>
+              <button class="chip" data-fwop="hba">Flash HBA</button>
+              <button class="chip" data-fwop="expander">Flash Expander</button>
+              <button class="chip" data-fwop="drive">Flash Drive</button>
+              <button class="chip" data-fwop="sgformat">520B→512B Format</button>
+            </div>
+          </div>
+
+          <!-- Sub-panel 1: Read-Only Diagnostics -->
+          <div class="fw-panel active" id="fw-panel-inspect">
+            <p class="muted" style="margin-top:0;">Run non-destructive hardware, SCSI/SES inquiry, and LVFS firmware checks with real-time streaming output in the console.</p>
+            <div class="fw-action-stack">
+              <div class="fw-action-row">
+                <div>
+                  <strong>Quick SAS &amp; HBA Sysfs Dump</strong>
+                  <div class="muted">Lists HBA firmware/BIOS, expanders, and lsscsi map (no password needed)</div>
+                </div>
+                <button class="btn btn-sm btn-accent" id="btn-fw-inspect-quick">Run Quick Inspect</button>
+              </div>
+              <div class="fw-action-row">
+                <div>
+                  <strong>Full Privileged SAS / HBA / Enclosure Inspect</strong>
+                  <div class="muted">Runs sas2flash/sas3flash/storcli list + sg_inq on every SES enclosure (pkexec)</div>
+                </div>
+                <button class="btn btn-sm btn-ok" id="btn-fw-inspect-full">Run Full Inspect</button>
+              </div>
+              <div class="fw-action-row">
+                <div>
+                  <strong>LVFS Firmware Updates (fwupdmgr)</strong>
+                  <div class="muted">Checks Linux Vendor Firmware Service for NVMe, SATA, BIOS &amp; PCIe updates</div>
+                </div>
+                <div class="row-gap">
+                  <button class="btn btn-sm" id="btn-fw-fwupd-check">Check Devices</button>
+                  <button class="btn btn-sm btn-accent" id="btn-fw-fwupd-refresh">Refresh &amp; Check</button>
+                </div>
+              </div>
+              <div class="fw-action-row">
+                <div style="flex:1;min-width:200px;">
+                  <strong>Deep SAS Expander SES Status (sg_inq + sg_ses)</strong>
+                  <div class="muted">Reads expander VPD 0x83, config page, and live temperature/voltage/slot sensors</div>
+                  <select id="fw-ses-select" class="input" style="margin-top:6px;"></select>
+                </div>
+                <button class="btn btn-sm btn-accent" id="btn-fw-ses-run">Inspect SES</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-panel 2: Flash SAS HBA -->
+          <form class="fw-panel form-grid" id="fw-panel-hba">
+            <div class="full-span alert-banner alert-warn" style="margin:0;">
+              <strong>HBA Flash Caution:</strong> Flashing a SAS HBA resets the controller and temporarily drops all attached drives. Never flash during an active MooseFS evacuation or heavy disk I/O. Always preview with <b>Dry Run</b> first.
+            </div>
+            <label>
+              <span>Target HBA Controller</span>
+              <select name="controller" id="fw-hba-select" class="input"></select>
+            </label>
+            <label>
+              <span>Flash Utility</span>
+              <select name="tool" id="fw-hba-tool" class="input">
+                <option value="auto">Auto-detect installed tool</option>
+                <option value="sas2flash">sas2flash (LSI SAS2008 / 2116 / 2308)</option>
+                <option value="sas3flash">sas3flash (LSI SAS3008 / 34xx)</option>
+                <option value="storcli">storcli / perccli (MegaRAID / 9400 / 9500)</option>
+              </select>
+            </label>
+            <label class="full-span">
+              <span>Firmware Image Path (.bin / .rom)</span>
+              <div class="row-gap" style="flex-wrap:nowrap;">
+                <input type="text" name="fw_file" id="fw-hba-file" class="input mono" placeholder="/path/to/2116it.bin" />
+                <button type="button" class="btn btn-sm" data-validate-for="fw-hba-file" data-meta-for="fw-hba-meta">Verify</button>
+              </div>
+              <div id="fw-hba-meta" class="muted mono"></div>
+            </label>
+            <label class="full-span">
+              <span>Optional BIOS ROM Path (sas2flash/sas3flash -b, leave blank for IT-only)</span>
+              <input type="text" name="bios_file" class="input mono" placeholder="/path/to/mptsas2.rom (optional)" />
+            </label>
+            <label class="toggle-inline full-span">
+              <input type="checkbox" name="advanced" />
+              <span>Enable advanced mode (<code>-o</code>) for cross-flashing / NVData mismatch</span>
+            </label>
+            <label class="full-span">
+              <span class="text-danger">Confirmation Token (type <b id="fw-hba-token-lbl">FLASH-HBA-0</b> to execute):</span>
+              <input type="text" id="fw-hba-confirm" class="input mono" placeholder="FLASH-HBA-0" />
+            </label>
+            <div class="full-span row-gap">
+              <button type="button" class="btn" id="btn-fw-hba-dry">Preview Command (Dry Run)</button>
+              <button type="submit" class="btn btn-danger" id="btn-fw-hba-exec">Flash HBA Firmware</button>
+            </div>
+          </form>
+
+          <!-- Sub-panel 3: Flash SAS Expander -->
+          <form class="fw-panel form-grid" id="fw-panel-expander">
+            <div class="full-span alert-banner alert-warn" style="margin:0;">
+              <strong>Expander Flash Caution:</strong> Targets are strictly verified as SCSI Type 13 (SES Enclosure) before sending <code>sg_write_buffer</code>. Ensure your firmware image matches the exact expander vendor &amp; model (e.g. HP SAS EXP Card).
+            </div>
+            <label class="full-span">
+              <span>Target SAS Expander / SES Enclosure (/dev/sg*)</span>
+              <select name="sg_dev" id="fw-exp-select" class="input"></select>
+            </label>
+            <label class="full-span">
+              <span>Expander Firmware Image Path</span>
+              <div class="row-gap" style="flex-wrap:nowrap;">
+                <input type="text" name="fw_file" id="fw-exp-file" class="input mono" placeholder="/path/to/expander_fw.bin" />
+                <button type="button" class="btn btn-sm" data-validate-for="fw-exp-file" data-meta-for="fw-exp-meta">Verify</button>
+              </div>
+              <div id="fw-exp-meta" class="muted mono"></div>
+            </label>
+            <label>
+              <span>SCSI Write Buffer Mode</span>
+              <select name="mode" class="input">
+                <option value="dmc_offs">dmc_offs (Mode 7 — Segmented w/ offsets &amp; activate)</option>
+                <option value="dmc">dmc (Mode 5 — Single-shot download &amp; activate)</option>
+                <option value="dmc_offs_defer">dmc_offs_defer (Mode 0xE — Deferred + activate_mc)</option>
+              </select>
+            </label>
+            <label>
+              <span>Chunk Size (--bpw bytes)</span>
+              <select name="bpw" class="input">
+                <option value="4096" selected>4096 bytes (Safest / Universal)</option>
+                <option value="8192">8192 bytes</option>
+                <option value="16384">16384 bytes</option>
+                <option value="32768">32768 bytes (Common for HP/Broadcom)</option>
+                <option value="65536">65536 bytes</option>
+              </select>
+            </label>
+            <label class="toggle-inline full-span">
+              <input type="checkbox" name="activate" checked />
+              <span>Send <code>activate_mc</code> (Mode 0xF) after deferred download</span>
+            </label>
+            <label class="full-span">
+              <span class="text-danger">Confirmation Token (type <b id="fw-exp-token-lbl">FLASH-sg</b> to execute):</span>
+              <input type="text" id="fw-exp-confirm" class="input mono" />
+            </label>
+            <div class="full-span row-gap">
+              <button type="button" class="btn" id="btn-fw-exp-dry">Preview Command (Dry Run)</button>
+              <button type="submit" class="btn btn-danger" id="btn-fw-exp-exec">Flash Expander Firmware</button>
+            </div>
+          </form>
+
+          <!-- Sub-panel 4: Flash Drive Firmware -->
+          <form class="fw-panel form-grid" id="fw-panel-drive">
+            <div class="full-span alert-banner alert-warn" style="margin:0;">
+              <strong>Drive Firmware Caution:</strong> Unmount or evacuate drives before flashing. Protected OS disks and mounted drives are blocked unless explicitly overridden.
+            </div>
+            <label class="full-span">
+              <span>Target Drive</span>
+              <select name="device" id="fw-drv-select" class="input"></select>
+            </label>
+            <label class="full-span">
+              <span>Drive Firmware File (.lod / .bin / .fw / .fwpkg)</span>
+              <div class="row-gap" style="flex-wrap:nowrap;">
+                <input type="text" name="fw_file" id="fw-drv-file" class="input mono" placeholder="/path/to/drive_firmware.lod" />
+                <button type="button" class="btn btn-sm" data-validate-for="fw-drv-file" data-meta-for="fw-drv-meta">Verify</button>
+              </div>
+              <div id="fw-drv-meta" class="muted mono"></div>
+            </label>
+            <label>
+              <span>Flash Method</span>
+              <select name="method" class="input">
+                <option value="auto">Auto (SAS→sg_write_buffer, SATA→hdparm, NVMe→nvme-cli)</option>
+                <option value="sg_write_buffer">sg_write_buffer (SAS / SCSI Mode 7)</option>
+                <option value="hdparm">hdparm (--fwdownload-mode7 for SATA)</option>
+                <option value="nvme">nvme-cli (fw-download + fw-commit)</option>
+                <option value="openseachest">openSeaChest_Firmware (Enterprise segmented)</option>
+              </select>
+            </label>
+            <label>
+              <span>NVMe Firmware Slot (NVMe only)</span>
+              <input type="number" name="nvme_slot" class="input" value="1" min="0" max="7" />
+            </label>
+            <label class="toggle-inline full-span">
+              <input type="checkbox" name="allow_online" />
+              <span>Allow online update on mounted non-OS drive (only if firmware supports deferred/online activation)</span>
+            </label>
+            <label class="full-span">
+              <span class="text-danger">Confirmation Token (type <b id="fw-drv-token-lbl">FLASH-sda</b> to execute):</span>
+              <input type="text" id="fw-drv-confirm" class="input mono" />
+            </label>
+            <div class="full-span row-gap">
+              <button type="button" class="btn" id="btn-fw-drv-dry">Preview Command (Dry Run)</button>
+              <button type="submit" class="btn btn-danger" id="btn-fw-drv-exec">Flash Drive Firmware</button>
+            </div>
+          </form>
+
+          <!-- Sub-panel 5: 520B -> 512B Enterprise SAS Reformat -->
+          <form class="fw-panel form-grid" id="fw-panel-sgformat">
+            <div class="full-span alert-banner alert-crit" style="margin:0;">
+              <strong>Destructive Low-Level Reformat (sg_format):</strong> Converts NetApp/EMC/IBM 520B or 528B enterprise SAS drives to standard 512B/4096B sectors. <b>ERASES ALL DATA</b> and may take several hours on multi-TB drives. Live progress streams in the console.
+            </div>
+            <label class="full-span">
+              <span>Target Unmounted SAS Drive (OS &amp; mounted drives excluded)</span>
+              <select name="device" id="fw-sgf-select" class="input"></select>
+            </label>
+            <label>
+              <span>Target Logical Sector Size</span>
+              <select name="sector_size" class="input">
+                <option value="512" selected>512 Bytes (Universal Linux / MooseFS standard)</option>
+                <option value="4096">4096 Bytes (4Kn native)</option>
+              </select>
+            </label>
+            <label class="toggle-inline" style="align-self:end;padding-bottom:6px;">
+              <input type="checkbox" name="fmtpinfo_zero" checked />
+              <span>Disable Type 1/2/3 Protection Info (<code>--fmtpinfo=0</code>)</span>
+            </label>
+            <label class="full-span">
+              <span class="text-danger">Confirmation Token (type <b id="fw-sgf-token-lbl">FORMAT-sda</b> to execute):</span>
+              <input type="text" id="fw-sgf-confirm" class="input mono" />
+            </label>
+            <div class="full-span row-gap">
+              <button type="button" class="btn" id="btn-fw-sgf-dry">Preview Command (Dry Run)</button>
+              <button type="submit" class="btn btn-danger" id="btn-fw-sgf-exec">Start Low-Level sg_format</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Right: Live Streaming Console Terminal -->
+        <div class="card console-card" id="fw-console-card">
+          <div class="console-toolbar">
+            <div class="row-gap">
+              <span class="console-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <strong id="console-job-title">Live SAS &amp; Firmware Console</strong>
+              <span id="console-status-pill" class="pill pill-muted">IDLE</span>
+              <span id="console-timer" class="mono muted"></span>
+            </div>
+            <div class="row-gap">
+              <select id="console-job-history" class="input input-xs" title="Switch recent console jobs">
+                <option value="">Recent jobs (none)</option>
+              </select>
+              <label class="toggle-inline" style="font-size:11.5px;">
+                <input type="checkbox" id="console-autoscroll" checked />
+                <span>Auto-scroll</span>
+              </label>
+              <button class="btn btn-sm btn-danger hidden" id="btn-console-stop">Stop</button>
+              <button class="btn btn-sm" id="btn-console-copy">Copy</button>
+              <button class="btn btn-sm" id="btn-console-download">Save .log</button>
+              <button class="btn btn-sm" id="btn-console-clear">Clear</button>
+            </div>
+          </div>
+          <div id="console-cmd-bar" class="console-cmd-bar mono muted">Ready — run any inspection, dry-run preview, or firmware command to stream live stdout/stderr here.</div>
+          <div id="console-output" class="console-output" role="log" aria-live="polite"></div>
+        </div>
+      </div>
+
+      <!-- Drive Firmware Revisions Table -->
+      <div class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2>Drive Firmware Revisions &amp; Sector Geometry</h2>
+            <span class="muted">Every detected SAS, SATA &amp; NVMe drive with active firmware revision, /dev/sg* node, and logical/physical sector size</span>
+          </div>
+          <input type="search" id="fw-drive-search" class="input input-sm" placeholder="Filter by model, rev, serial, 520B..." />
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Device</th>
+                <th>Model / Serial</th>
+                <th>Transport</th>
+                <th>Firmware Rev</th>
+                <th>SG Node</th>
+                <th>Sectors (Log / Phy)</th>
+                <th>State</th>
+                <th class="right">Tools</th>
+              </tr>
+            </thead>
+            <tbody id="fw-drives-table-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: ALERTS, LOGS & SETTINGS -->
+    <section id="view-logs" class="view">
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <h2>Settings &amp; Operating Mode</h2>
+            <span class="muted">Portable across any Linux host</span>
+          </div>
+          <form id="settings-form" class="form-grid">
+            <label>
+              <span>Operating Mode</span>
+              <select name="mode" class="input">
+                <option value="auto">Auto-Detect (MooseFS if present, else Standalone)</option>
+                <option value="moosefs">MooseFS + System Drive Manager</option>
+                <option value="standalone">Standalone Linux Drive Manager (No MooseFS)</option>
+              </select>
+            </label>
+            <label>
+              <span>MooseFS Master Host</span>
+              <input type="text" name="master_host" class="input" placeholder="mfsmaster or 127.0.0.1" />
+            </label>
+            <label>
+              <span>Poll Interval (seconds)</span>
+              <input type="number" name="poll_interval_sec" class="input" min="2" max="60" />
+            </label>
+            <label>
+              <span>Bind Address (restart required for LAN change)</span>
+              <select name="listen_host" class="input">
+                <option value="127.0.0.1">127.0.0.1 (Local machine only — safest)</option>
+                <option value="0.0.0.0">0.0.0.0 (LAN dashboard access on port 8787)</option>
+              </select>
+            </label>
+            <label>
+              <span>Temp Warning (°C)</span>
+              <input type="number" name="temp_warn_c" class="input" min="30" max="80" />
+            </label>
+            <label>
+              <span>Temp Critical (°C)</span>
+              <input type="number" name="temp_crit_c" class="input" min="35" max="90" />
+            </label>
+            <label>
+              <span>Helium Warning (%)</span>
+              <input type="number" name="helium_warn" class="input" min="30" max="99" />
+            </label>
+            <label>
+              <span>Helium Critical (%)</span>
+              <input type="number" name="helium_crit" class="input" min="10" max="95" />
+            </label>
+            <div class="form-actions full-span">
+              <button type="submit" class="btn btn-accent">Save Settings</button>
+              <span id="settings-msg" class="muted"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Recent Health Alerts &amp; Missing Files</h2>
+            <button id="btn-reload-logs" class="btn btn-sm">Reload Logs</button>
+          </div>
+          <div id="missing-files-box"></div>
+          <h3>Health Monitor Alerts</h3>
+          <pre id="log-alerts" class="log-box">Loading...</pre>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header"><h2>Kernel Disk / HBA / Filesystem Log</h2></div>
+          <pre id="log-kernel" class="log-box tall">Loading...</pre>
+        </div>
+        <div class="card" id="card-log-mfs">
+          <div class="card-header"><h2>MooseFS Master &amp; Chunkserver Events</h2></div>
+          <pre id="log-moosefs" class="log-box tall">Loading...</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Slide-Over Drive Detail Drawer -->
+  <div id="drawer-backdrop" class="modal-backdrop hidden"></div>
+  <aside id="drive-drawer" class="drawer hidden">
+    <div class="drawer-header">
+      <div>
+        <h2 id="drawer-title">Drive Details</h2>
+        <div id="drawer-sub" class="muted"></div>
+      </div>
+      <button id="drawer-close" class="btn btn-sm">Close</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- Add Drive Wizard Modal -->
+  <div id="add-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="add-modal-title">Add Drive</h2>
+          <div id="add-modal-sub" class="muted"></div>
+        </div>
+        <button id="add-modal-close" class="btn btn-sm">Close</button>
+      </div>
+      <form id="add-drive-form" class="form-grid">
+        <input type="hidden" name="device" />
+        <label>
+          <span>Target Role</span>
+          <select name="target" id="add-target" class="input">
+            <option value="moosefs">Add to MooseFS Cluster</option>
+            <option value="standalone">Standalone Linux Mount (No MooseFS)</option>
+          </select>
+        </label>
+        <label>
+          <span>Provisioning Action</span>
+          <select name="action" id="add-action" class="input">
+            <option value="format">Format Drive (GPT + New Filesystem — ERASES DISK)</option>
+            <option value="adopt">Adopt Existing Partition / Mount (Preserves Data)</option>
+          </select>
+        </label>
+        <label id="wrap-fstype">
+          <span>Filesystem</span>
+          <select name="fstype" class="input">
+            <option value="xfs">XFS (Recommended for MooseFS &amp; large media)</option>
+            <option value="ext4">ext4 (Universal Linux default)</option>
+            <option value="btrfs">Btrfs (Checksums &amp; snapshots)</option>
+          </select>
+        </label>
+        <label id="wrap-label">
+          <span>Volume Label (max 12 chars)</span>
+          <input type="text" name="label" class="input" maxlength="12" />
+        </label>
+        <label class="full-span">
+          <span>Drive ID / Mount Folder Name</span>
+          <input type="text" name="drive_id" id="add-drive-id" class="input" />
+        </label>
+        <label class="full-span">
+          <span>Mount Path</span>
+          <input type="text" name="mount_path" id="add-mount-path" class="input" />
+        </label>
+        <label class="mfs-only-field">
+          <span>MooseFS Chunkserver Port (auto-allocated)</span>
+          <input type="number" name="port" id="add-port" class="input" />
+        </label>
+        <label class="mfs-only-field">
+          <span>Leave Free Space</span>
+          <input type="text" name="leave_space" class="input" value="50GiB" />
+        </label>
+        <label class="toggle-inline">
+          <input type="checkbox" name="add_fstab" checked />
+          <span>Add watchdog-safe entry to /etc/fstab (auto-backups fstab)</span>
+        </label>
+        <label class="toggle-inline mfs-only-field">
+          <input type="checkbox" name="fsync" checked />
+          <span>Enable HDD_FSYNC_BEFORE_CLOSE=1</span>
+        </label>
+        <label class="full-span" id="wrap-confirm-format">
+          <span class="text-danger">Safety Confirmation (required to execute Format — type device name e.g. <b>sdbx</b>):</span>
+          <input type="text" id="add-confirm-input" class="input" placeholder="Type device name (e.g. sdbx) before clicking Execute" />
+        </label>
+        <div class="full-span">
+          <div class="row-gap">
+            <button type="button" id="btn-add-preview" class="btn">Preview Plan (Dry Run)</button>
+            <button type="submit" id="btn-add-execute" class="btn btn-danger">Execute Provisioning</button>
+          </div>
+        </div>
+      </form>
+      <pre id="add-output" class="log-box hidden"></pre>
+    </div>
+  </div>
+
+  <!-- Action Confirmation Modal (Evacuate / Retire / Unmount) -->
+  <div id="confirm-modal" class="modal hidden">
+    <div class="modal-card sm">
+      <div class="modal-header">
+        <h2 id="confirm-title">Confirm Action</h2>
+        <button id="confirm-close" class="btn btn-sm">Close</button>
+      </div>
+      <div id="confirm-desc" class="muted" style="margin-bottom:10px;"></div>
+      <pre id="confirm-plan" class="log-box"></pre>
+      <label class="full-span" style="display:block;margin:10px 0;">
+        <span id="confirm-prompt-label">Type confirmation token to proceed:</span>
+        <input type="text" id="confirm-token-input" class="input" />
+      </label>
+      <div class="row-gap">
+        <button id="confirm-exec" class="btn btn-danger">Confirm &amp; Execute</button>
+        <button id="confirm-cancel" class="btn">Cancel</button>
+      </div>
+      <pre id="confirm-output" class="log-box hidden" style="margin-top:10px;"></pre>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

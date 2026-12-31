@@ -1,0 +1,62 @@
+# Maintainer: rinkydinkyproject <https://github.com/rinkydinkyproject/drivedeck>
+pkgname=drivedeck
+pkgver=1.1.0
+pkgrel=1
+pkgdesc="Universal Linux Drive Health, SAS Firmware & MooseFS Cluster Management GUI and Live Dashboard"
+arch=('any')
+url="https://github.com/rinkydinkyproject/drivedeck"
+license=('MIT')
+depends=(
+  'python'
+  'python-aiohttp'
+  'python-psutil'
+  'smartmontools'
+  'parted'
+  'util-linux'
+  'sg3_utils'
+  'polkit'
+  'curl'
+)
+optdepends=(
+  'moosefs: MooseFS distributed storage cluster control plane support'
+  'fwupd: LVFS firmware update checking (fwupdmgr)'
+  'hdparm: SATA drive firmware flashing'
+  'nvme-cli: NVMe drive firmware download & commit'
+  'lsscsi: Detailed SCSI/SAS enclosure mapping'
+  'xfsprogs: Format new drives with XFS'
+  'e2fsprogs: Format new drives with ext4'
+  'btrfs-progs: Format new drives with Btrfs'
+  'chromium: Native frameless desktop & kiosk dashboard window'
+)
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/rinkydinkyproject/drivedeck/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+
+  # Application library & web assets
+  install -dm755 "${pkgdir}/usr/lib/drivedeck"
+  cp -a drivedeck "${pkgdir}/usr/lib/drivedeck/"
+  find "${pkgdir}/usr/lib/drivedeck" -type d -name '__pycache__' -exec rm -rf {} +
+
+  # Privileged Polkit helper entrypoint
+  install -Dm755 packaging/drivedeck-helper "${pkgdir}/usr/lib/drivedeck/drivedeck-helper"
+  chmod 755 "${pkgdir}/usr/lib/drivedeck/drivedeck/actions/helper.py"
+
+  # CLI & GUI launcher
+  install -Dm755 drivedeck-launch "${pkgdir}/usr/bin/drivedeck"
+
+  # Polkit policy, desktop entry, icon & user systemd unit
+  install -Dm644 packaging/polkit/org.drivedeck.helper.policy \
+    "${pkgdir}/usr/share/polkit-1/actions/org.drivedeck.helper.policy"
+  install -Dm644 packaging/drivedeck.desktop \
+    "${pkgdir}/usr/share/applications/drivedeck.desktop"
+  install -Dm644 packaging/drivedeck.svg \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/drivedeck.svg"
+  install -Dm644 packaging/systemd/drivedeck.service \
+    "${pkgdir}/usr/lib/systemd/user/drivedeck.service"
+
+  # License & docs
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

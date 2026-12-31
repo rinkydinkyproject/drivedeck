@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=DriveDeck
+GenericName=Drive, SAS Firmware & MooseFS Control Center
+Comment=Live Linux drive telemetry, SMART/Helium monitoring, SAS topology & firmware tools, and MooseFS cluster management
+Exec=/usr/bin/drivedeck
+Icon=drivedeck
+Terminal=false
+Categories=System;Monitor;HardwareSettings;
+Keywords=disk;smart;helium;moosefs;storage;sas;firmware;monitor;dashboard;
+Actions=kiosk;
+
+[Desktop Action kiosk]
+Name=Open in Monitor Dashboard (Kiosk) Mode
+Exec=/usr/bin/drivedeck --kiosk

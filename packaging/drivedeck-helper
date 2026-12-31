@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Installed system-wide entrypoint for DriveDeck privileged helper (Polkit/pkexec)."""
+import sys
+
+if "/usr/lib/drivedeck" not in sys.path:
+    sys.path.insert(0, "/usr/lib/drivedeck")
+
+from drivedeck.actions.helper import main
+
+if __name__ == "__main__":
+    main()
